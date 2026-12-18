@@ -89,7 +89,7 @@ export function WorkflowCanvas({
         <button className="tool-button" title="添加 Agent" onClick={() => onCreateNode('agent')}><Plus size={16} /></button>
         <span className="tool-divider" />
         <button className="tool-button" title="适应画布" onClick={() => flow?.fitView({ padding: 0.18, duration: 400 })}><ArrowDownToLine size={15} /></button>
-        <button className="tool-button" title="保存草稿" onClick={() => { onPersist(); onNotify('工作流已保存到本机') }}><Save size={15} /></button>
+        <button className="tool-button" title="保存到服务端" onClick={onPersist}><Save size={15} /></button>
         <button className="tool-button" title="复制 JSON" onClick={onCopyJson}><Copy size={14} /></button>
         <span className="tool-divider" />
         <button className="tool-button" title="帮助" onClick={() => onNotify('可拖入节点、连接端口，选中节点后编辑配置。')}><CircleHelp size={15} /></button>

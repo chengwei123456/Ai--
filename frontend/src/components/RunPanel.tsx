@@ -1,27 +1,86 @@
-import { AlertCircle, Check, CheckCircle2, Clock3, Play, SquareTerminal } from 'lucide-react'
+import { useState } from 'react'
+import { AlertCircle, Check, CheckCircle2, Clock3, Play, ShieldCheck, Square, SquareTerminal } from 'lucide-react'
+import type { ApprovalRequest, RunStatus } from '../lib/api'
 import type { RunEvent } from '../types/workflow'
 
 type RunPanelProps = {
+  runId: string | null
+  status: RunStatus | null
+  elapsedSeconds: number
   running: boolean
-  runCount: number
+  requirement: string
+  approval: ApprovalRequest | null
+  decisionBusy: boolean
   events: RunEvent[]
+  onRequirementChange: (value: string) => void
   onRun: () => void
-  onClear: () => void
+  onCancel: () => void
+  onDecision: (decision: 'approve' | 'reject', criteria: string[]) => void
 }
 
-export function RunPanel({ running, runCount, events, onRun, onClear }: RunPanelProps) {
+const statusLabels: Record<RunStatus, string> = {
+  queued: '排队中', running: '进行中', waiting_approval: '等待审批', completed: '已完成',
+  manual: '需要人工处理', rejected: '已驳回', cancelled: '已取消', failed: '执行失败', interrupted: '已中断',
+}
+
+export function RunPanel({
+  runId,
+  status,
+  elapsedSeconds,
+  running,
+  requirement,
+  approval,
+  decisionBusy,
+  events,
+  onRequirementChange,
+  onRun,
+  onCancel,
+  onDecision,
+}: RunPanelProps) {
+  const [criteriaEdit, setCriteriaEdit] = useState<{ nodeId: string; value: string } | null>(null)
+  const criteriaText = approval && criteriaEdit?.nodeId === approval.node_id
+    ? criteriaEdit.value
+    : approval?.spec?.acceptance_criteria?.join('\n') ?? ''
+  const completedSteps = events.filter((event) => event.type === 'node.completed').length
+  const criteria = criteriaText.split('\n').map((item) => item.trim()).filter(Boolean)
+  const stateLabel = status ? statusLabels[status] : '等待运行'
+
   return <div className="run-panel">
     <div className="run-summary">
-      <div className="run-summary-top"><span className="run-number">RUN #{String(runCount).padStart(4, '0')}</span><span className={`run-state ${running ? 'is-running' : 'is-ready'}`}><i />{running ? '进行中' : events.length ? '已完成' : '等待运行'}</span></div>
+      <div className="run-summary-top">
+        <span className="run-number">{runId ? `RUN ${runId.slice(0, 8).toUpperCase()}` : '尚无运行记录'}</span>
+        <span className={`run-state ${running ? 'is-running' : status === 'completed' ? 'is-ready' : ''}`}><i />{stateLabel}</span>
+      </div>
       <h3>多 AI 研发工作流</h3>
-      <p>失败后返工，并将浏览器证据传递给开发角色。</p>
-      <div className="run-stats"><span><Clock3 size={13} />{events.length ? '4.8 秒' : '--'}</span><span><CheckCircle2 size={13} />{events.length ? '11 步' : '0 步'}</span></div>
+      <p>后端执行工作流；Agent 使用服务端配置的模型模式，默认是模拟模型。</p>
+      <div className="run-stats"><span><Clock3 size={13} />{runId ? `${elapsedSeconds} 秒` : '--'}</span><span><CheckCircle2 size={13} />{completedSteps} 步</span></div>
     </div>
-    <div className="run-log-heading"><span>执行事件</span><button onClick={onClear}>清空</button></div>
-    {events.length === 0 ? <div className="empty-run"><SquareTerminal size={21} /><span>暂无运行记录</span><button className="button button-run" onClick={onRun}><Play size={13} fill="currentColor" />运行前端演示</button></div> : <div className="event-list">{events.map((event) => <div className={`run-event ${event.tone}`} key={event.id}>
-      <span className="event-marker">{event.tone === 'success' ? <Check size={12} /> : event.tone === 'warning' ? <AlertCircle size={12} /> : <span />}</span>
-      <div className="event-copy"><div><b>{event.title}</b><time>{event.time}</time></div><p>{event.detail}</p></div>
-    </div>)}</div>}
-    <div className="simulation-note"><AlertCircle size={13} /><span>前端演示数据，不代表真实模型调用或后端执行结果。</span></div>
+
+    {!running && <div className="run-requirement">
+      <label htmlFor="run-requirement">本次需求</label>
+      <textarea id="run-requirement" value={requirement} onChange={(event) => onRequirementChange(event.target.value)} rows={3} />
+      <button className="button button-run" onClick={onRun} disabled={!requirement.trim()}><Play size={13} fill="currentColor" />运行工作流</button>
+    </div>}
+
+    {running && <div className="run-active-actions"><span><i />后端任务正在运行</span><button className="button button-stop" onClick={onCancel}><Square size={11} fill="currentColor" />取消</button></div>}
+
+    {approval && <section className="approval-box">
+      <div className="approval-title"><ShieldCheck size={15} /><b>等待人工审批</b></div>
+      {approval.spec?.summary && <p>{approval.spec.summary}</p>}
+      <label htmlFor="approval-criteria">验收标准（每行一项）</label>
+      <textarea id="approval-criteria" rows={5} value={criteriaText} onChange={(event) => setCriteriaEdit({ nodeId: approval.node_id, value: event.target.value })} />
+      <div className="approval-actions">
+        <button className="button button-quiet-light" onClick={() => onDecision('reject', criteria)} disabled={decisionBusy}>驳回</button>
+        <button className="button button-run" onClick={() => onDecision('approve', criteria)} disabled={decisionBusy || criteria.length === 0}><Check size={13} />{decisionBusy ? '提交中' : '通过并继续'}</button>
+      </div>
+    </section>}
+
+    <div className="run-log-heading"><span>执行事件</span><span>{events.length} 条</span></div>
+    {events.length === 0
+      ? <div className="empty-run"><SquareTerminal size={21} /><span>{runId ? '等待后端事件…' : '暂无运行记录'}</span>{!running && !runId && <button className="button button-run" onClick={onRun} disabled={!requirement.trim()}><Play size={13} fill="currentColor" />开始运行</button>}</div>
+      : <div className="event-list">{events.map((event) => <div className={`run-event ${event.tone}`} key={event.id}>
+        <span className="event-marker">{event.tone === 'success' ? <Check size={12} /> : event.tone === 'warning' ? <AlertCircle size={12} /> : <span />}</span>
+        <div className="event-copy"><div><b>{event.title}</b><time>{event.time}</time></div><p>{event.detail}</p></div>
+      </div>)}</div>}
   </div>
 }

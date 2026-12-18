@@ -8,8 +8,23 @@ import { HeaderBar } from './components/HeaderBar'
 import { NodeInspector } from './components/NodeInspector'
 import { NodePalette } from './components/NodePalette'
 import { WorkflowCanvas } from './components/WorkflowCanvas'
-import { API_BASE, DRAFT_KEY, initialWorkflow, loadWorkflow, makeEdge, makeNode, nodeMeta, parseWorkflow, serializeWorkflow, validateWorkflowData } from './lib/workflow'
+import { cancelRun, checkApiHealth, createRun, decideRun, getRun, listRuns, saveWorkflow, subscribeToRun, validateWorkflow, type ApprovalRequest, type RunStatus, type RunStreamEvent, type RunSummary } from './lib/api'
+import { DRAFT_KEY, initialWorkflow, loadWorkflow, makeEdge, makeNode, nodeMeta, parseWorkflow, serializeWorkflow, validateWorkflowData } from './lib/workflow'
 import type { CanvasNode, NodeData, NodeKind, RunEvent } from './types/workflow'
+
+const WORKFLOW_ID_KEY = 'agent-canvas:workflow-id:v1'
+const DEFAULT_REQUIREMENT = '提示在最后一次点击后 3 秒消失，淡出时再次点击也要重新计时'
+const ACTIVE_RUN_STATUSES = new Set<RunStatus>(['queued', 'running', 'waiting_approval'])
+
+function isActiveRun(status: RunStatus) {
+  return ACTIVE_RUN_STATUSES.has(status)
+}
+
+function eventTone(type: string): RunEvent['tone'] {
+  if (type === 'run.completed') return 'success'
+  if (type === 'approval.required' || type === 'run.manual' || type === 'run.failed' || type === 'run.rejected') return 'warning'
+  return 'neutral'
+}
 
 export default function App() {
   const [initial] = useState(loadWorkflow)
@@ -20,13 +35,24 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<'config' | 'runs'>('config')
   const [toast, setToast] = useState('')
   const [savedAt, setSavedAt] = useState(initial.restored ? '已恢复本地草稿' : '本地草稿已同步')
-  const [running, setRunning] = useState(false)
   const [apiStatus, setApiStatus] = useState<'idle' | 'ok' | 'offline'>('idle')
   const [events, setEvents] = useState<RunEvent[]>([])
-  const [runCount, setRunCount] = useState(12)
+  const [runs, setRuns] = useState<RunSummary[]>([])
+  const [runId, setRunId] = useState<string | null>(null)
+  const [runStatus, setRunStatus] = useState<RunStatus | null>(null)
+  const [elapsedSeconds, setElapsedSeconds] = useState(0)
+  const [requirement, setRequirement] = useState(DEFAULT_REQUIREMENT)
+  const [approval, setApproval] = useState<ApprovalRequest | null>(null)
+  const [decisionBusy, setDecisionBusy] = useState(false)
   const [showHistory, setShowHistory] = useState(false)
   const [activeEdgeId, setActiveEdgeId] = useState<string | null>(null)
-  const timers = useRef<number[]>([])
+  const [saving, setSaving] = useState(false)
+  const eventSourceClose = useRef<(() => void) | null>(null)
+  const streamGeneration = useRef(0)
+  const workflowId = useRef(localStorage.getItem(WORKFLOW_ID_KEY) ?? undefined)
+  const nodesRef = useRef(nodes)
+  const edgesRef = useRef(edges)
+  const running = runStatus !== null && isActiveRun(runStatus)
   const selected = nodes.find((node) => node.id === selectedId) ?? null
 
   const notify = useCallback((message: string) => {
@@ -34,7 +60,162 @@ export default function App() {
     window.setTimeout(() => setToast(''), 2800)
   }, [])
 
-  useEffect(() => () => timers.current.forEach(window.clearTimeout), [])
+  const refreshRuns = useCallback(async () => {
+    try {
+      const result = await listRuns()
+      setRuns(result.items)
+      setApiStatus('ok')
+      return result.items
+    } catch {
+      setApiStatus('offline')
+      return []
+    }
+  }, [])
+
+  const handleRunEvent = useCallback((event: RunStreamEvent) => {
+    const { type, payload } = event
+    const nodeId = typeof payload.node_id === 'string' ? payload.node_id : null
+    const currentNode = nodesRef.current.find((node) => node.id === nodeId)
+    const nodeTitle = currentNode?.data.title ?? (typeof payload.kind === 'string' && payload.kind in nodeMeta ? nodeMeta[payload.kind as NodeKind].label : '工作流节点')
+    let title = type
+    let detail = ''
+
+    if (type === 'run.started') {
+      title = '运行已提交'
+      detail = '后端已接收工作流快照，正在启动执行。'
+    } else if (type === 'node.started') {
+      const attempt = typeof payload.attempt === 'number' ? payload.attempt : 1
+      title = `${nodeTitle}开始`
+      detail = `第 ${attempt} 轮执行中。`
+      if (nodeId) setNodes((current) => current.map((node) => node.id === nodeId ? { ...node, data: { ...node.data, status: 'running' } } : node))
+    } else if (type === 'node.completed') {
+      const resultStatus = payload.status === 'rejected' ? 'failed' : 'success'
+      const output = typeof payload.output === 'object' && payload.output !== null ? payload.output as Record<string, unknown> : {}
+      title = `${nodeTitle}${resultStatus === 'failed' ? '已驳回' : '完成'}`
+      detail = nodeTitle === '浏览器测试'
+        ? output.passed === true ? '浏览器验收通过。' : `浏览器验收发现 ${Array.isArray(output.failures) ? output.failures.length : '未通过'} 项问题。`
+        : nodeTitle === 'AI Agent' || currentNode?.data.kind === 'agent'
+          ? typeof output.summary === 'string' ? output.summary : 'Agent 已返回结构化结果。'
+          : '节点执行结果已写入运行记录。'
+      if (nodeId) setNodes((current) => current.map((node) => node.id === nodeId ? { ...node, data: { ...node.data, status: resultStatus } } : node))
+      if (resultStatus === 'failed') {
+        setRunStatus('rejected')
+        setApproval(null)
+        window.setTimeout(() => { void refreshRuns() }, 0)
+      }
+    } else if (type === 'edge.traversed') {
+      const source = typeof payload.source === 'string' ? payload.source : ''
+      const target = typeof payload.target === 'string' ? payload.target : ''
+      const port = typeof payload.port === 'string' ? payload.port : 'next'
+      const edge = edgesRef.current.find((item) => item.source === source && item.target === target && (item.sourceHandle ?? 'next') === port)
+      setActiveEdgeId(edge?.id ?? null)
+      title = `流转至 ${nodesRef.current.find((node) => node.id === target)?.data.title ?? '下一个节点'}`
+      detail = port === 'true' ? '判断结果：通过。' : port === 'false' ? '判断结果：失败，沿返工出口继续。' : '后端已沿此连线推进流程。'
+    } else if (type === 'approval.required') {
+      const spec = typeof payload.spec === 'object' && payload.spec !== null ? payload.spec as ApprovalRequest['spec'] : null
+      setApproval({ node_id: typeof payload.node_id === 'string' ? payload.node_id : '', spec })
+      setRunStatus('waiting_approval')
+      title = '等待人工审批'
+      detail = spec?.summary ?? '请检查验收标准并决定是否继续。'
+    } else if (type === 'approval.decided') {
+      const approved = payload.decision === 'approve'
+      setRunStatus(approved ? 'running' : 'rejected')
+      setApproval(null)
+      title = approved ? '审批已通过' : '审批已驳回'
+      detail = Array.isArray(payload.acceptance_criteria)
+        ? `确认了 ${payload.acceptance_criteria.length} 项验收标准。`
+        : approved ? '后端已恢复工作流执行。' : '后端已停止后续执行。'
+    } else {
+      const terminalStatus: Partial<Record<string, RunStatus>> = {
+        'run.completed': 'completed', 'run.manual': 'manual', 'run.rejected': 'rejected',
+        'run.cancelled': 'cancelled', 'run.failed': 'failed', 'run.interrupted': 'interrupted', 'run.timeout': 'manual',
+      }
+      const mappedStatus = terminalStatus[type]
+      if (mappedStatus) {
+        setRunStatus(mappedStatus)
+        setApproval(null)
+        setActiveEdgeId(null)
+        if (mappedStatus === 'failed') setNodes((current) => current.map((node) => node.data.status === 'running' ? { ...node, data: { ...node.data, status: 'failed' } } : node))
+        title = mappedStatus === 'completed' ? '运行完成' : mappedStatus === 'cancelled' ? '运行已取消' : mappedStatus === 'rejected' ? '审批已驳回' : mappedStatus === 'manual' ? '需要人工处理' : mappedStatus === 'interrupted' ? '运行已中断' : '运行失败'
+        detail = String(payload.reason ?? payload.error ?? (mappedStatus === 'completed' ? '工作流已到达交付节点。' : '后端已结束本次运行。'))
+        window.setTimeout(() => { void refreshRuns() }, 0)
+      } else {
+        title = '工作流事件'
+        detail = JSON.stringify(payload)
+      }
+    }
+
+    setEvents((current) => {
+      if (current.some((item) => item.id === event.id)) return current
+      const time = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', second: '2-digit' }).format(event.receivedAt)
+      return [{ id: event.id, type, title, detail, time, tone: eventTone(type) }, ...current].slice(0, 100)
+    })
+  }, [refreshRuns, setNodes])
+
+  useEffect(() => {
+    nodesRef.current = nodes
+    edgesRef.current = edges
+  }, [edges, nodes])
+
+  const openRun = useCallback(async (id: string, knownRun?: RunSummary) => {
+    const generation = ++streamGeneration.current
+    eventSourceClose.current?.()
+    eventSourceClose.current = null
+    setRunId(id)
+    setRunStatus(knownRun?.status ?? 'queued')
+    setElapsedSeconds(0)
+    setEvents([])
+    setApproval(null)
+    setActiveEdgeId(null)
+    setNodes((current) => current.map((node) => ({ ...node, data: { ...node.data, status: 'idle' } })))
+    try {
+      const detail = await getRun(id)
+      if (generation !== streamGeneration.current) return
+      setRunStatus(detail.status)
+      const startedAt = Date.parse(detail.created_at)
+      const endedAt = isActiveRun(detail.status) ? Date.now() : Date.parse(detail.updated_at)
+      setElapsedSeconds(Math.max(0, Math.floor((endedAt - startedAt) / 1000)))
+      const latestNodeStatus = new Map<string, string>()
+      detail.node_runs.forEach((nodeRun) => latestNodeStatus.set(nodeRun.node_id, nodeRun.status))
+      setNodes((current) => current.map((node) => {
+        const status = latestNodeStatus.get(node.id)
+        const normalized = status === 'running' ? 'running' : status === 'success' ? 'success' : status === 'failed' || status === 'rejected' ? 'failed' : 'idle'
+        return { ...node, data: { ...node.data, status: normalized } }
+      }))
+      if (isActiveRun(detail.status)) setActiveTab('runs')
+      eventSourceClose.current = subscribeToRun(id, {
+        onOpen: () => setApiStatus('ok'),
+        onError: (closed) => { if (closed) setApiStatus('offline') },
+        onEvent: handleRunEvent,
+      })
+      setApiStatus('ok')
+    } catch (error) {
+      if (generation === streamGeneration.current) {
+        setApiStatus('offline')
+        notify(error instanceof Error ? error.message : '无法读取运行记录')
+      }
+    }
+  }, [handleRunEvent, notify, setNodes])
+
+  useEffect(() => {
+    void checkApiHealth().then(() => setApiStatus('ok')).catch(() => setApiStatus('offline'))
+    void listRuns().then((result) => {
+      setRuns(result.items)
+      setApiStatus('ok')
+      const activeRun = result.items.find((run) => isActiveRun(run.status))
+      if (activeRun) void openRun(activeRun.id, activeRun)
+    }).catch(() => setApiStatus('offline'))
+    return () => {
+      streamGeneration.current += 1
+      eventSourceClose.current?.()
+    }
+  }, [openRun])
+
+  useEffect(() => {
+    if (!running) return
+    const interval = window.setInterval(() => setElapsedSeconds((seconds) => seconds + 1), 1000)
+    return () => window.clearInterval(interval)
+  }, [running])
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -48,10 +229,24 @@ export default function App() {
     return () => window.clearTimeout(timer)
   }, [nodes, edges])
 
-  const persist = useCallback(() => {
-    localStorage.setItem(DRAFT_KEY, JSON.stringify(serializeWorkflow(nodes, edges)))
-    setSavedAt(`已保存 ${new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit' }).format(new Date())}`)
-  }, [edges, nodes])
+  const persist = useCallback(async () => {
+    const draft = serializeWorkflow(nodes, edges)
+    localStorage.setItem(DRAFT_KEY, JSON.stringify(draft))
+    setSaving(true)
+    try {
+      const saved = await saveWorkflow(draft, workflowId.current)
+      workflowId.current = saved.id
+      localStorage.setItem(WORKFLOW_ID_KEY, saved.id)
+      setSavedAt(`服务端版本 v${saved.version}`)
+      setApiStatus('ok')
+      notify(`工作流已保存到服务端（v${saved.version}）`)
+    } catch (error) {
+      setApiStatus('offline')
+      notify(error instanceof Error ? error.message : '服务端保存失败，本地草稿仍已保存')
+    } finally {
+      setSaving(false)
+    }
+  }, [edges, nodes, notify])
 
   const connect = useCallback((connection: Connection) => {
     if (!connection.source || !connection.target || connection.source === connection.target) return
@@ -102,67 +297,70 @@ export default function App() {
     const errors = validateWorkflowData(draft)
     if (errors.length) { notify(errors[0]); return }
     try {
-      const response = await fetch(`${API_BASE}/workflows/validate`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(draft),
-      })
-      if (!response.ok) throw new Error('接口拒绝了工作流数据')
+      const result = await validateWorkflow(draft)
       setApiStatus('ok')
+      if (!result.valid) throw new Error(result.errors?.[0] ?? '后端结构校验未通过')
       notify('后端结构校验通过')
-    } catch {
+    } catch (error) {
       setApiStatus('offline')
-      notify('前端基础检查通过；后端校验服务当前未连接')
+      notify(error instanceof Error ? error.message : '后端校验服务当前未连接')
     }
   }, [edges, nodes, notify])
 
-  const addEvent = useCallback((title: string, detail: string, tone: RunEvent['tone'] = 'neutral') => {
-    const time = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', second: '2-digit' }).format(new Date())
-    setEvents((current) => [{ id: crypto.randomUUID(), title, detail, time, tone }, ...current].slice(0, 30))
-  }, [])
-
-  const runDemo = useCallback(() => {
+  const startRun = useCallback(async () => {
     if (running) return
+    const draft = serializeWorkflow(nodes, edges)
+    const errors = validateWorkflowData(draft)
+    if (errors.length) { notify(errors[0]); return }
+    if (!requirement.trim()) { notify('请填写本次需求'); return }
     setActiveTab('runs')
-    setRunCount((count) => count + 1)
+    setRunStatus('queued')
+    setRunId(null)
+    setElapsedSeconds(0)
     setEvents([])
-    setRunning(true)
+    setApproval(null)
     setActiveEdgeId(null)
     setNodes((current) => current.map((node) => ({ ...node, data: { ...node.data, status: 'idle' } })))
-    addEvent('前端演示已启动', '模拟数据，不调用真实 AI 或后端执行器。', 'warning')
-    const path = ['start', 'product', 'approval', 'developer', 'browser-test', 'condition', 'retry', 'developer', 'browser-test', 'condition', 'end']
-    path.forEach((id, index) => {
-      const timer = window.setTimeout(() => {
-        const previousId = path[index - 1]
-        const nextId = path[index + 1]
-        const flowEdge = edges.find((edge) =>
-          index === 0
-            ? edge.source === id && edge.target === nextId
-            : edge.source === previousId && edge.target === id,
-        )
-        setActiveEdgeId(flowEdge?.id ?? null)
-        const failedTest = index === 5
-        setNodes((current) => current.map((node) => {
-          if (node.id === id) return { ...node, data: { ...node.data, status: 'running' } }
-          if (index > 0 && node.id === path[index - 1]) return { ...node, data: { ...node.data, status: failedTest ? 'failed' : 'success' } }
-          return node
-        }))
-        const currentNode = nodes.find((node) => node.id === id)
-        addEvent(nodeMeta[currentNode?.data.kind ?? 'start'].label,
-          id === 'retry' ? '检测到失败证据，开始有限返工。' : id === 'end' ? '模拟流程已交付。' : '正在执行模拟步骤。',
-          id === 'retry' ? 'warning' : 'neutral')
-        if (index === path.length - 1) {
-          const finish = window.setTimeout(() => {
-            setNodes((current) => current.map((node) => path.includes(node.id) ? { ...node, data: { ...node.data, status: 'success' } } : node))
-            setActiveEdgeId(null)
-            setRunning(false)
-            addEvent('演示完成', '第一次测试失败，返工后通过。', 'success')
-            notify('模拟运行完成：失败 → 返工 → 通过')
-          }, 450)
-          timers.current.push(finish)
-        }
-      }, 900 * index)
-      timers.current.push(timer)
-    })
-  }, [addEvent, edges, nodes, notify, running, setNodes])
+    try {
+      const created = await createRun(draft, requirement.trim())
+      setApiStatus('ok')
+      await refreshRuns()
+      void openRun(created.id)
+      notify('后端已开始执行工作流')
+    } catch (error) {
+      setRunStatus(null)
+      setApiStatus('offline')
+      notify(error instanceof Error ? error.message : '无法启动后端运行')
+    }
+  }, [edges, nodes, notify, openRun, refreshRuns, requirement, running, setNodes])
+
+  const stopRun = useCallback(async () => {
+    if (!runId) return
+    try {
+      await cancelRun(runId)
+      setRunStatus('cancelled')
+      setApproval(null)
+      setApiStatus('ok')
+      notify('已向后端发送取消请求')
+    } catch (error) {
+      notify(error instanceof Error ? error.message : '取消运行失败')
+    }
+  }, [notify, runId])
+
+  const submitDecision = useCallback(async (decision: 'approve' | 'reject', criteria: string[]) => {
+    if (!runId) return
+    setDecisionBusy(true)
+    try {
+      const result = await decideRun(runId, decision, criteria)
+      setRunStatus(result.status)
+      setApproval(null)
+      notify(decision === 'approve' ? '审批已通过，后端继续执行' : '已驳回本次运行')
+    } catch (error) {
+      notify(error instanceof Error ? error.message : '审批提交失败')
+    } finally {
+      setDecisionBusy(false)
+    }
+  }, [notify, runId])
 
   const resetWorkflow = useCallback(() => {
     const next = initialWorkflow()
@@ -182,12 +380,13 @@ export default function App() {
 
   return <main className="app-shell">
     <HeaderBar
-      savedAt={savedAt}
+      savedAt={saving ? '正在保存到服务端…' : savedAt}
       running={running}
       onImport={importJson}
       onExport={exportJson}
       onValidate={validate}
-      onRun={runDemo}
+      onRun={startRun}
+      onCancel={stopRun}
       onToggleHistory={() => setShowHistory((value) => !value)}
     />
     <div className="workspace">
@@ -195,7 +394,7 @@ export default function App() {
         onCreateNode={(kind) => createNode(kind)}
         onRestoreExample={resetWorkflow}
         onOpenRuns={() => setActiveTab('runs')}
-        onOpenModels={() => notify('模型配置将在后端接入阶段启用')}
+        onOpenModels={() => notify('模型由后端的 AGENTCANVAS_AGENT_MODE 和节点配置控制')}
       />
       <WorkflowCanvas
         nodes={nodes}
@@ -212,7 +411,7 @@ export default function App() {
         onClearSelection={() => setSelectedId('')}
         onCreateNode={(kind) => createNode(kind)}
         onDropNode={(kind, point) => createNode(kind, point)}
-        onPersist={persist}
+        onPersist={() => { void persist() }}
         onCopyJson={copyJson}
         onNotify={notify}
         onRestoreExample={resetWorkflow}
@@ -221,15 +420,24 @@ export default function App() {
         selected={selected}
         activeTab={activeTab}
         running={running}
-        runCount={runCount}
+        runId={runId}
+        runStatus={runStatus}
+        elapsedSeconds={elapsedSeconds}
+        requirement={requirement}
+        approval={approval}
+        decisionBusy={decisionBusy}
         events={events}
+        runs={runs}
         showHistory={showHistory}
         setActiveTab={setActiveTab}
         setShowHistory={setShowHistory}
         onDeleteSelected={deleteSelected}
         updateSelected={updateSelected}
-        onRun={runDemo}
-        onClearRuns={() => setEvents([])}
+        onRun={startRun}
+        onCancel={stopRun}
+        onDecision={submitDecision}
+        onRequirementChange={setRequirement}
+        onSelectRun={(run) => { void openRun(run.id, run) }}
         onExportJson={exportJson}
         onNotify={notify}
       />

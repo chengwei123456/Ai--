@@ -31,6 +31,7 @@ export type WorkflowDraft = {
 export type WorkflowGraph = { nodes: CanvasNode[]; edges: Edge[] }
 export type RunEvent = {
   id: string
+  type?: string
   title: string
   detail: string
   time: string

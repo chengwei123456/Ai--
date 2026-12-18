@@ -1,0 +1,133 @@
+import { API_BASE } from './workflow'
+import type { WorkflowDraft } from '../types/workflow'
+
+export type RunStatus = 'queued' | 'running' | 'waiting_approval' | 'completed' | 'manual' | 'rejected' | 'cancelled' | 'failed' | 'interrupted'
+
+export type RunSummary = {
+  id: string
+  name: string
+  status: RunStatus
+  current_node_id: string | null
+  last_seq: number
+  created_at: string
+  updated_at: string
+}
+
+export type ApprovalRequest = {
+  node_id: string
+  spec: { summary?: string; acceptance_criteria?: string[] } | null
+}
+
+export type RunStreamEvent = {
+  id: string
+  type: string
+  payload: Record<string, unknown>
+  receivedAt: Date
+}
+
+export type RunStreamHandlers = {
+  onEvent: (event: RunStreamEvent) => void
+  onOpen: () => void
+  onError: (closed: boolean) => void
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const response = await fetch(`${API_BASE}${path}`, {
+    ...init,
+    headers: { 'Content-Type': 'application/json', ...init?.headers },
+  })
+  if (!response.ok) {
+    let message = `服务请求失败 (${response.status})`
+    try {
+      const body = await response.json() as { detail?: unknown }
+      if (typeof body.detail === 'string') message = body.detail
+      else if (Array.isArray(body.detail)) message = body.detail.join('；')
+    } catch {
+      // 保留状态码提示，响应可能不是 JSON。
+    }
+    throw new Error(message)
+  }
+  return response.json() as Promise<T>
+}
+
+export function checkApiHealth() {
+  return request<{ ok: boolean }>('/health')
+}
+
+export function validateWorkflow(workflow: WorkflowDraft) {
+  return request<{ valid: boolean; errors?: string[] }>('/workflows/validate', {
+    method: 'POST',
+    body: JSON.stringify(workflow),
+  })
+}
+
+export function saveWorkflow(workflow: WorkflowDraft, id?: string) {
+  return request<{ id: string; version: number }>('/workflows', {
+    method: 'POST',
+    body: JSON.stringify({ id, name: '多 AI 研发工作流', graph: workflow }),
+  })
+}
+
+export function createRun(workflow: WorkflowDraft, requirement: string) {
+  return request<{ id: string; status: RunStatus; created_at: string }>('/runs', {
+    method: 'POST',
+    body: JSON.stringify({ workflow, name: '多 AI 研发工作流', requirement }),
+  })
+}
+
+export function listRuns() {
+  return request<{ items: RunSummary[] }>('/runs?limit=50')
+}
+
+export function getRun(id: string) {
+  return request<RunSummary & {
+    snapshot: WorkflowDraft
+    node_runs: { node_id: string; status: string }[]
+  }>(`/runs/${encodeURIComponent(id)}`)
+}
+
+export function decideRun(id: string, decision: 'approve' | 'reject', acceptanceCriteria?: string[]) {
+  return request<{ status: RunStatus }>(`/runs/${encodeURIComponent(id)}/decision`, {
+    method: 'POST',
+    body: JSON.stringify({ decision, acceptance_criteria: acceptanceCriteria }),
+  })
+}
+
+export function cancelRun(id: string) {
+  return request<{ status: RunStatus }>(`/runs/${encodeURIComponent(id)}/cancel`, { method: 'POST' })
+}
+
+const RUN_EVENT_TYPES = [
+  'run.started', 'run.completed', 'run.manual', 'run.rejected', 'run.cancelled', 'run.failed', 'run.interrupted', 'run.timeout',
+  'node.started', 'node.completed', 'edge.traversed', 'approval.required', 'approval.decided',
+]
+
+export function subscribeToRun(id: string, handlers: RunStreamHandlers, after = 0) {
+  const source = new EventSource(`${API_BASE}/runs/${encodeURIComponent(id)}/events?after=${after}`)
+  source.onopen = handlers.onOpen
+  source.onerror = () => handlers.onError(source.readyState === EventSource.CLOSED)
+  for (const type of RUN_EVENT_TYPES) {
+    source.addEventListener(type, (rawEvent) => {
+      const event = rawEvent as MessageEvent<string>
+      let payload: Record<string, unknown> = {}
+      try {
+        payload = JSON.parse(event.data) as Record<string, unknown>
+      } catch {
+        payload = { message: event.data }
+      }
+      handlers.onEvent({
+        id: event.lastEventId || `${id}-${Date.now()}`,
+        type,
+        payload,
+        receivedAt: new Date(),
+      })
+      if (
+        ['run.completed', 'run.manual', 'run.rejected', 'run.cancelled', 'run.failed', 'run.interrupted', 'run.timeout'].includes(type) ||
+        (type === 'node.completed' && payload.status === 'rejected')
+      ) {
+        source.close()
+      }
+    })
+  }
+  return () => source.close()
+}
