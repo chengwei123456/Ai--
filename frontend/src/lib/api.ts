@@ -22,6 +22,18 @@ export type WorkflowSummary = {
 
 export type SavedWorkflow = WorkflowSummary & { graph: WorkflowDraft }
 
+export type ModelProvider = {
+  id: string
+  name: string
+  base_url: string
+  api_format: 'openai_compatible'
+  models: string[]
+  has_api_key: boolean
+  api_key_hint: string
+  created_at: string
+  updated_at: string
+}
+
 export type ApprovalRequest = {
   node_id: string
   spec: { summary?: string; acceptance_criteria?: string[]; [key: string]: unknown } | null
@@ -68,7 +80,42 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     }
     throw new Error(message)
   }
+  if (response.status === 204) return undefined as T
   return response.json() as Promise<T>
+}
+
+export function listModelProviders() {
+  return request<{ items: ModelProvider[] }>('/model-providers')
+}
+
+export function discoverModels(baseUrl: string, apiKey: string) {
+  return request<{ models: string[] }>('/model-providers/discover', {
+    method: 'POST',
+    body: JSON.stringify({ base_url: baseUrl, api_key: apiKey }),
+  })
+}
+
+export function discoverSavedProviderModels(id: string, baseUrl: string) {
+  return request<{ models: string[] }>(`/model-providers/${encodeURIComponent(id)}/discover`, {
+    method: 'POST',
+    body: JSON.stringify({ base_url: baseUrl }),
+  })
+}
+
+export function createModelProvider(input: { name: string; base_url: string; api_key: string; models: string[] }) {
+  return request<ModelProvider>('/model-providers', { method: 'POST', body: JSON.stringify(input) })
+}
+
+export function updateModelProvider(id: string, input: { name: string; base_url: string; api_key?: string; models: string[] }) {
+  return request<ModelProvider>(`/model-providers/${encodeURIComponent(id)}`, { method: 'PUT', body: JSON.stringify(input) })
+}
+
+export function refreshModelProvider(id: string) {
+  return request<ModelProvider>(`/model-providers/${encodeURIComponent(id)}/refresh`, { method: 'POST' })
+}
+
+export function deleteModelProvider(id: string) {
+  return request<void>(`/model-providers/${encodeURIComponent(id)}`, { method: 'DELETE' })
 }
 
 export function checkApiHealth() {

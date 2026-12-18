@@ -48,7 +48,7 @@ export function makeNode(id: string, kind: NodeKind, x: number, y: number, extra
       title: item.label,
       subtitle: item.subtitle,
       status: 'idle',
-      ...(kind === 'agent' ? { provider: 'default', model_id: '', temperature: 0.2, prompt: '根据输入完成任务，并以 JSON 格式返回结果。', input_mapping: {} } : {}),
+      ...(kind === 'agent' ? { provider: 'mock', model_provider_id: '', model_id: '', temperature: 0.2, prompt: '根据输入完成任务，并以 JSON 格式返回结果。', input_mapping: {} } : {}),
       ...(kind === 'retry' ? { max_retries: 2 } : {}),
       ...extra,
     },

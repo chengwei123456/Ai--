@@ -1,14 +1,15 @@
-import { ChevronDown, FileJson2, History, MousePointer2, Sparkles, SquareTerminal, ArrowRight, Settings2, X } from 'lucide-react'
+import { ChevronDown, FileJson2, History, MousePointer2, Sparkles, SquareTerminal, ArrowRight, Settings2, X, KeyRound } from 'lucide-react'
 import type { Dispatch, SetStateAction } from 'react'
 import { nodeMeta } from '../lib/workflow'
 import type { CanvasNode, NodeData, RunEvent } from '../types/workflow'
-import type { ApprovalRequest, RunStatus, RunSummary } from '../lib/api'
+import type { ApprovalRequest, ModelProvider, RunStatus, RunSummary } from '../lib/api'
 import { RunPanel } from './RunPanel'
 import { NodeInputMappingEditor, type MappingSource } from './NodeInputMappingEditor'
 import type { Edge } from '@xyflow/react'
 
 type NodeInspectorProps = {
   selected: CanvasNode | null
+  modelProviders: ModelProvider[]
   nodes: CanvasNode[]
   edges: Edge[]
   activeTab: 'config' | 'runs'
@@ -33,10 +34,12 @@ type NodeInspectorProps = {
   onSelectRun: (run: RunSummary) => void
   onExportJson: () => void
   onNotify: (message: string) => void
+  onOpenModels: () => void
 }
 
 export function NodeInspector({
   selected,
+  modelProviders,
   nodes,
   edges,
   activeTab,
@@ -61,6 +64,7 @@ export function NodeInspector({
   onSelectRun,
   onExportJson,
   onNotify,
+  onOpenModels,
 }: NodeInspectorProps) {
   const deleteSelected = () => {
     if (!selected) return
@@ -103,8 +107,18 @@ export function NodeInspector({
         <div className="inspector-description">{nodeMeta[selected.data.kind].description}</div>
         <div className="field-group"><label>节点名称</label><input className="field-input" value={selected.data.title} onChange={(event) => updateSelected({ title: event.target.value })} /></div>
         {selected.data.kind === 'agent' && <>
-          <div className="field-group"><label htmlFor="agent-provider">Provider</label><div className="select-wrap"><select id="agent-provider" className="field-input" value={String(selected.data.provider ?? 'default')} onChange={(event) => updateSelected({ provider: event.target.value })}><option value="default">使用服务端默认</option><option value="mock">模拟 Provider</option><option value="openai_compatible">OpenAI 兼容接口</option></select><ChevronDown size={14} /></div></div>
-          <div className="field-group"><label htmlFor="agent-model">模型名称</label><input id="agent-model" className="field-input" value={String(selected.data.model_id ?? '')} placeholder="留空时使用服务端默认模型" onChange={(event) => updateSelected({ model_id: event.target.value })} /></div>
+          <div className="field-group"><label htmlFor="agent-provider">模型服务</label><div className="select-wrap"><select id="agent-provider" className="field-input" value={selected.data.provider === 'mock' ? 'mock' : String(selected.data.model_provider_id ?? '')} onChange={(event) => {
+            const providerId = event.target.value
+            if (providerId === 'mock') {
+              updateSelected({ provider: 'mock', model_provider_id: '', model_id: '' })
+              return
+            }
+            const provider = modelProviders.find((item) => item.id === providerId)
+            updateSelected({ provider: 'openai_compatible', model_provider_id: providerId, model_id: provider?.models.includes(String(selected.data.model_id ?? '')) ? selected.data.model_id : '' })
+          }}><option value="mock">模拟模型</option>{modelProviders.map((provider) => <option key={provider.id} value={provider.id}>{provider.name} · {provider.models.length} 个模型</option>)}</select><ChevronDown size={14} /></div>
+            {modelProviders.length === 0 && selected.data.provider !== 'mock' ? <button className="agent-models-empty" onClick={onOpenModels}><KeyRound size={13} />先添加一个模型服务</button> : null}
+          </div>
+          {selected.data.provider !== 'mock' && <div className="field-group"><label htmlFor="agent-model">模型</label><div className="select-wrap"><select id="agent-model" className="field-input" value={String(selected.data.model_id ?? '')} onChange={(event) => updateSelected({ model_id: event.target.value })} disabled={!modelProviders.find((item) => item.id === selected.data.model_provider_id)?.models.length}><option value="">选择模型</option>{modelProviders.find((item) => item.id === selected.data.model_provider_id)?.models.map((model) => <option key={model} value={model}>{model}</option>)}</select><ChevronDown size={14} /></div></div>}
           <div className="field-group"><label htmlFor="agent-temperature">Temperature</label><input id="agent-temperature" className="field-input" type="number" min="0" max="2" step="0.1" value={Number(selected.data.temperature ?? 0.2)} onChange={(event) => updateSelected({ temperature: Math.max(0, Math.min(2, Number(event.target.value))) })} /></div>
           <div className="field-group"><label htmlFor="agent-prompt">系统提示词</label><textarea id="agent-prompt" className="field-input prompt-input" value={String(selected.data.prompt ?? '')} onChange={(event) => updateSelected({ prompt: event.target.value })} rows={5} /><small className="field-hint"><Sparkles size={12} />Agent 输出必须是 JSON 对象，供后续节点继续处理。</small></div>
           <NodeInputMappingEditor

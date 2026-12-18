@@ -9,7 +9,8 @@ import { NodeInspector } from './components/NodeInspector'
 import { NodePalette } from './components/NodePalette'
 import { WorkflowCanvas } from './components/WorkflowCanvas'
 import { WorkflowManager } from './components/WorkflowManager'
-import { cancelRun, checkApiHealth, createRun, decideRun, getRun, listRuns, saveWorkflow, subscribeToRun, validateWorkflow, type ApprovalRequest, type RunStatus, type RunStreamEvent, type RunSummary, type SavedWorkflow } from './lib/api'
+import { ModelProviderManager } from './components/ModelProviderManager'
+import { cancelRun, checkApiHealth, createRun, decideRun, getRun, listModelProviders, listRuns, saveWorkflow, subscribeToRun, validateWorkflow, type ApprovalRequest, type ModelProvider, type RunStatus, type RunStreamEvent, type RunSummary, type SavedWorkflow } from './lib/api'
 import { DRAFT_KEY, initialWorkflow, loadWorkflow, makeEdge, makeNode, nodeMeta, parseWorkflow, serializeWorkflow, validateWorkflowData } from './lib/workflow'
 import type { CanvasNode, NodeData, NodeKind, RunEvent } from './types/workflow'
 
@@ -54,6 +55,9 @@ export default function App() {
   const [activeEdgeId, setActiveEdgeId] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
   const [showWorkflowManager, setShowWorkflowManager] = useState(false)
+  const [showModelManager, setShowModelManager] = useState(false)
+  const [modelProviders, setModelProviders] = useState<ModelProvider[]>([])
+  const closeModelManager = useCallback(() => setShowModelManager(false), [])
   const eventSourceClose = useRef<(() => void) | null>(null)
   const streamGeneration = useRef(0)
   const workflowId = useRef(localStorage.getItem(WORKFLOW_ID_KEY) ?? undefined)
@@ -61,6 +65,25 @@ export default function App() {
   const edgesRef = useRef(edges)
   const running = runStatus !== null && isActiveRun(runStatus)
   const selected = nodes.find((node) => node.id === selectedId) ?? null
+
+  const refreshModelProviders = useCallback(async () => {
+    try {
+      const result = await listModelProviders()
+      setModelProviders(result.items)
+    } catch {
+      // 允许画布在后端离线时继续编辑；服务恢复后再加载模型列表。
+    }
+  }, [])
+
+  useEffect(() => {
+    let active = true
+    void listModelProviders().then(({ items }) => {
+      if (active) setModelProviders(items)
+    }).catch(() => {
+      // 允许画布在后端离线时继续编辑；服务恢复后再加载模型列表。
+    })
+    return () => { active = false }
+  }, [])
 
   const notify = useCallback((message: string) => {
     setToast(message)
@@ -446,7 +469,7 @@ export default function App() {
         onCreateNode={(kind) => createNode(kind)}
         onRestoreExample={resetWorkflow}
         onOpenRuns={() => setActiveTab('runs')}
-        onOpenModels={() => notify('模型由后端的 AGENTCANVAS_AGENT_MODE 和节点配置控制')}
+        onOpenModels={() => setShowModelManager(true)}
         onOpenWorkflows={() => setShowWorkflowManager(true)}
       />
       <WorkflowCanvas
@@ -472,6 +495,7 @@ export default function App() {
       />
       <NodeInspector
         selected={selected}
+        modelProviders={modelProviders}
         nodes={nodes}
         edges={edges}
         activeTab={activeTab}
@@ -496,6 +520,7 @@ export default function App() {
         onSelectRun={(run) => { void openRun(run.id, run) }}
         onExportJson={exportJson}
         onNotify={notify}
+        onOpenModels={() => setShowModelManager(true)}
       />
     </div>
     <WorkflowManager
@@ -505,6 +530,11 @@ export default function App() {
       onClose={() => setShowWorkflowManager(false)}
       onLoad={loadManagedWorkflow}
       onRename={renameManagedWorkflow}
+    />
+    <ModelProviderManager
+      open={showModelManager}
+      onClose={closeModelManager}
+      onChanged={() => { void refreshModelProviders() }}
     />
     <AnimatePresence>{toast && <motion.div className="toast" initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: 8 }}><CheckCircle2 size={15} />{toast}</motion.div>}</AnimatePresence>
   </main>
