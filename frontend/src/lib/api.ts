@@ -34,6 +34,34 @@ export type ModelProvider = {
   updated_at: string
 }
 
+export type ProjectContextFile = { path: string; content: string; original_content?: string }
+export type ProjectPlanTask = {
+  id: string
+  title: string
+  description: string
+  files: string[]
+  new_files: string[]
+}
+export type ProjectPlan = { summary: string; tasks: ProjectPlanTask[] }
+export type ProjectFileChange = {
+  path: string
+  original_content: string
+  proposed_content: string
+  is_new: boolean
+  diff: string
+}
+export type ProjectReviewFinding = {
+  severity: 'info' | 'warning' | 'blocking'
+  title: string
+  detail: string
+  path: string | null
+}
+export type ProjectReview = {
+  verdict: 'ready' | 'concerns' | 'changes_requested'
+  summary: string
+  findings: ProjectReviewFinding[]
+}
+
 export type ApprovalRequest = {
   node_id: string
   spec: { summary?: string; acceptance_criteria?: string[]; [key: string]: unknown } | null
@@ -86,6 +114,49 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 
 export function listModelProviders() {
   return request<{ items: ModelProvider[] }>('/model-providers')
+}
+
+export function createProjectPlan(input: {
+  provider_id: string
+  model_id: string
+  requirement: string
+  available_files: string[]
+  files: ProjectContextFile[]
+}) {
+  return request<ProjectPlan>('/project-tasks/plan', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  })
+}
+
+export function implementProjectTask(input: {
+  provider_id: string
+  model_id: string
+  requirement: string
+  summary: string
+  task: ProjectPlanTask
+  available_files: string[]
+  files: ProjectContextFile[]
+}) {
+  return request<{ task_id: string; changes: ProjectFileChange[] }>('/project-tasks/implement-task', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  })
+}
+
+export function reviewProjectChanges(input: {
+  provider_id: string
+  model_id: string
+  requirement: string
+  summary: string
+  tasks: ProjectPlanTask[]
+  context_files: ProjectContextFile[]
+  changes: Pick<ProjectFileChange, 'path' | 'original_content' | 'proposed_content' | 'is_new'>[]
+}) {
+  return request<ProjectReview>('/project-tasks/review', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  })
 }
 
 export function discoverModels(baseUrl: string, apiKey: string) {

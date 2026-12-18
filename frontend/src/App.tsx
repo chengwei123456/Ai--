@@ -10,6 +10,7 @@ import { NodePalette } from './components/NodePalette'
 import { WorkflowCanvas } from './components/WorkflowCanvas'
 import { WorkflowManager } from './components/WorkflowManager'
 import { ModelProviderManager } from './components/ModelProviderManager'
+import { ProjectTaskWorkspace } from './components/ProjectTaskWorkspace'
 import { cancelRun, checkApiHealth, createRun, decideRun, getRun, listModelProviders, listRuns, saveWorkflow, subscribeToRun, validateWorkflow, type ApprovalRequest, type ModelProvider, type RunStatus, type RunStreamEvent, type RunSummary, type SavedWorkflow } from './lib/api'
 import { DRAFT_KEY, initialWorkflow, loadWorkflow, makeEdge, makeNode, nodeMeta, parseWorkflow, serializeWorkflow, validateWorkflowData } from './lib/workflow'
 import type { CanvasNode, NodeData, NodeKind, RunEvent } from './types/workflow'
@@ -56,6 +57,7 @@ export default function App() {
   const [saving, setSaving] = useState(false)
   const [showWorkflowManager, setShowWorkflowManager] = useState(false)
   const [showModelManager, setShowModelManager] = useState(false)
+  const [activeWorkspace, setActiveWorkspace] = useState<'workflow' | 'project'>('workflow')
   const [modelProviders, setModelProviders] = useState<ModelProvider[]>([])
   const closeModelManager = useCallback(() => setShowModelManager(false), [])
   const eventSourceClose = useRef<(() => void) | null>(null)
@@ -462,10 +464,19 @@ export default function App() {
       onRun={startRun}
       onCancel={stopRun}
       onToggleHistory={() => setShowHistory((value) => !value)}
-      onManageWorkflow={() => setShowWorkflowManager(true)}
+      onManageWorkflow={() => activeWorkspace === 'project' ? setActiveWorkspace('workflow') : setShowWorkflowManager(true)}
+      projectMode={activeWorkspace === 'project'}
     />
-    <div className="workspace">
+    <div className={`workspace ${activeWorkspace === 'project' ? 'workspace-project' : ''}`}>
+      <div className={`project-view ${activeWorkspace !== 'project' ? 'is-hidden' : ''}`}><ProjectTaskWorkspace
+        providers={modelProviders}
+        onBack={() => setActiveWorkspace('workflow')}
+        onOpenModels={() => setShowModelManager(true)}
+      /></div>
+      {activeWorkspace === 'workflow' && <>
       <NodePalette
+        activeWorkspace={activeWorkspace}
+        onOpenProjectTasks={() => setActiveWorkspace('project')}
         onCreateNode={(kind) => createNode(kind)}
         onRestoreExample={resetWorkflow}
         onOpenRuns={() => setActiveTab('runs')}
@@ -522,6 +533,7 @@ export default function App() {
         onNotify={notify}
         onOpenModels={() => setShowModelManager(true)}
       />
+      </>}
     </div>
     <WorkflowManager
       open={showWorkflowManager}

@@ -1,5 +1,5 @@
 import { useMemo, useState, type DragEvent } from 'react'
-import { History, LayoutTemplate, MoreHorizontal, Plus, Search, Settings2 } from 'lucide-react'
+import { FileCode2, History, LayoutTemplate, MoreHorizontal, Plus, Search, Settings2 } from 'lucide-react'
 import { nodeMeta, paletteKinds } from '../lib/workflow'
 import type { NodeKind } from '../types/workflow'
 
@@ -9,9 +9,11 @@ type NodePaletteProps = {
   onOpenRuns: () => void
   onOpenModels: () => void
   onOpenWorkflows: () => void
+  onOpenProjectTasks: () => void
+  activeWorkspace: 'workflow' | 'project'
 }
 
-export function NodePalette({ onCreateNode, onRestoreExample, onOpenRuns, onOpenModels, onOpenWorkflows }: NodePaletteProps) {
+export function NodePalette({ onCreateNode, onRestoreExample, onOpenRuns, onOpenModels, onOpenWorkflows, onOpenProjectTasks, activeWorkspace }: NodePaletteProps) {
   const [query, setQuery] = useState('')
   const filtered = useMemo(() => paletteKinds.filter((kind) =>
     `${nodeMeta[kind].label} ${nodeMeta[kind].category}`.toLowerCase().includes(query.trim().toLowerCase()),
@@ -24,7 +26,8 @@ export function NodePalette({ onCreateNode, onRestoreExample, onOpenRuns, onOpen
 
   return <aside className="left-sidebar">
     <div className="side-section-heading"><span>工作区</span><button className="icon-button tiny-icon" title="恢复示例" onClick={onRestoreExample}><Plus size={15} /></button></div>
-    <button className="nav-item is-current" onClick={onOpenWorkflows}><LayoutTemplate size={15} /><span>工作流</span></button>
+    <button className={`nav-item ${activeWorkspace === 'workflow' ? 'is-current' : ''}`} onClick={onOpenWorkflows}><LayoutTemplate size={15} /><span>工作流</span></button>
+    <button className={`nav-item ${activeWorkspace === 'project' ? 'is-current' : ''}`} onClick={onOpenProjectTasks}><FileCode2 size={15} /><span>项目任务</span></button>
     <button className="nav-item" onClick={onOpenRuns}><History size={15} /><span>运行历史</span></button>
     <button className="nav-item" onClick={onOpenModels}><Settings2 size={15} /><span>模型与密钥</span></button>
     <div className="sidebar-divider" />

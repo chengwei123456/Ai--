@@ -9,6 +9,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 from app.database import close_database, initialize_database
+from app.project_tasks import router as project_tasks_router
 from app.routes_events import router as events_router
 from app.routes_model_providers import router as model_providers_router
 from app.routes_runs import router as runs_router
@@ -36,18 +37,27 @@ app = FastAPI(title="AgentCanvas API", version="0.2.0", lifespan=lifespan)
 app.state.manager = manager
 app.include_router(workflows_router)
 app.include_router(model_providers_router)
+app.include_router(project_tasks_router)
 app.include_router(runs_router)
 app.include_router(events_router)
 
 
 @app.exception_handler(RequestValidationError)
 async def redact_sensitive_validation_inputs(_: Request, exc: RequestValidationError):
-    """FastAPI 默认会把校验失败的 input 放进响应；API Key 路径必须先脱敏。"""
+    """避免 API Key 和用户项目文本进入校验错误响应。"""
     errors = []
     for original in exc.errors():
         error = dict(original)
         location = error.get("loc", ())
-        if any(str(part).lower().replace("_", "").replace("-", "") == "apikey" for part in location):
+        sensitive_location = {
+            str(part).lower().replace("_", "").replace("-", "")
+            for part in location
+        }
+        if (
+            "apikey" in sensitive_location
+            or "content" in sensitive_location
+            or "originalcontent" in sensitive_location
+        ):
             error["input"] = "[REDACTED]"
         errors.append(error)
     return JSONResponse(status_code=422, content=jsonable_encoder({"detail": errors}))
