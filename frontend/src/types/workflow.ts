@@ -1,6 +1,6 @@
 import type { Edge, Node } from '@xyflow/react'
 
-export type NodeKind = 'start' | 'agent' | 'approval' | 'browser_test' | 'condition' | 'retry' | 'end'
+export type NodeKind = 'start' | 'agent' | 'approval' | 'browser_test' | 'project_apply' | 'condition' | 'retry' | 'end'
 export type NodeStatus = 'idle' | 'running' | 'success' | 'failed' | 'waiting'
 
 export type NodeData = {

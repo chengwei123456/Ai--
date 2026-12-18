@@ -100,6 +100,23 @@ def test_graph_requires_saved_provider_and_model_for_openai_agent():
         validate_graph(Workflow.model_validate(raw))
 
 
+def test_project_apply_node_requires_a_changes_mapping():
+    raw = {
+        "schema_version": 1,
+        "nodes": [
+            {"id": "start", "kind": "start", "position": {"x": 0, "y": 0}, "config": {}},
+            {"id": "apply", "kind": "project_apply", "position": {"x": 1, "y": 0}, "config": {}},
+            {"id": "end", "kind": "end", "position": {"x": 2, "y": 0}, "config": {}},
+        ],
+        "edges": [
+            {"id": "e1", "source": "start", "port": "next", "target": "apply"},
+            {"id": "e2", "source": "apply", "port": "next", "target": "end"},
+        ],
+    }
+    with _raises_graph_error("changes"):
+        validate_graph(Workflow.model_validate(raw))
+
+
 def test_model_provider_key_is_encrypted_and_used_by_agent(monkeypatch):
     import app.engine.agents as agents_module
     import app.routes_model_providers as provider_routes
@@ -352,6 +369,192 @@ def test_generic_agents_receive_mapped_outputs_and_use_uniform_envelopes():
         assert "event: run.completed" in replay.text
 
 
+def test_project_context_is_available_as_a_start_input_mapping():
+    workflow = {
+        "schema_version": 1,
+        "nodes": [
+            {"id": "start", "kind": "start", "position": {"x": 0, "y": 0}, "config": {}},
+            {
+                "id": "agent", "kind": "agent", "position": {"x": 1, "y": 0},
+                "config": {"provider": "mock", "input_mapping": {"files": "$run.project_files"}},
+            },
+            {"id": "end", "kind": "end", "position": {"x": 2, "y": 0}, "config": {}},
+        ],
+        "edges": [
+            {"id": "e1", "source": "start", "port": "next", "target": "agent"},
+            {"id": "e2", "source": "agent", "port": "next", "target": "end"},
+        ],
+    }
+    project_file = {"path": "src/app.py", "content": "print('old')"}
+    with TestClient(app) as client:
+        response = client.post("/api/runs", json={
+            "workflow": workflow,
+            "requirement": "Update the greeting",
+            "project_files": [project_file],
+        })
+        assert response.status_code == 202, response.text
+        run = wait_for_status(client, response.json()["id"], "completed")
+        agent = next(item for item in run["node_runs"] if item["node_id"] == "agent")
+        assert agent["input"]["mapped"]["files"] == [project_file]
+        assert agent["output"]["data"]["received"]["files"] == [project_file]
+
+
+def test_project_apply_shows_diffs_and_approval_applies_all_changes():
+    workflow = {
+        "schema_version": 1,
+        "nodes": [
+            {"id": "start", "kind": "start", "position": {"x": 0, "y": 0}, "config": {}},
+            {
+                "id": "builder", "kind": "agent", "position": {"x": 1, "y": 0},
+                "config": {
+                    "provider": "mock",
+                    "mock_output": {"changes": [
+                        {"path": "src/app.py", "content": "print('new')"},
+                        {"path": "src/new.py", "content": "print('created')"},
+                    ]},
+                },
+            },
+            {
+                "id": "apply", "kind": "project_apply", "position": {"x": 2, "y": 0},
+                "config": {"input_mapping": {"changes": "$nodes.builder.output.data.changes"}},
+            },
+            {"id": "end", "kind": "end", "position": {"x": 3, "y": 0}, "config": {}},
+        ],
+        "edges": [
+            {"id": "e1", "source": "start", "port": "next", "target": "builder"},
+            {"id": "e2", "source": "builder", "port": "next", "target": "apply"},
+            {"id": "e3", "source": "apply", "port": "next", "target": "end"},
+        ],
+    }
+    project_file = {"path": "src/app.py", "content": "print('old')"}
+    with TestClient(app) as client:
+        response = client.post("/api/runs", json={
+            "workflow": workflow,
+            "requirement": "Update the greeting",
+            "project_files": [project_file],
+        })
+        assert response.status_code == 202, response.text
+        run_id = response.json()["id"]
+        wait_for_status(client, run_id, "waiting_approval")
+        from app.run_manager import RunManager
+
+        changes = RunManager._project_changes(
+            [
+                {"path": "src/app.py", "content": "print('new')"},
+                {"path": "src/new.py", "content": "print('created')"},
+            ],
+            {"project_files": [project_file]},
+        )
+        assert "print('new')" in changes[0]["diff"]
+        assert "@@" in changes[0]["diff"]
+        assert changes[1]["is_new"] is True
+
+        old_file_selection = client.post(f"/api/runs/{run_id}/decision", json={
+            "decision": "approve", "project_paths": ["src/app.py"],
+        })
+        assert old_file_selection.status_code == 422
+        assert client.get(f"/api/runs/{run_id}").json()["status"] == "waiting_approval"
+
+        approved = client.post(f"/api/runs/{run_id}/decision", json={"decision": "approve"})
+        assert approved.status_code == 200
+        completed = wait_for_status(client, run_id, "completed")
+        apply_node = next(item for item in completed["node_runs"] if item["node_id"] == "apply")
+        assert apply_node["output"]["data"]["applied_paths"] == ["src/app.py", "src/new.py"]
+
+
+def test_workflow_project_files_and_changes_have_no_application_size_or_count_caps():
+    workflow = {
+        "schema_version": 1,
+        "nodes": [
+            {"id": "start", "kind": "start", "position": {"x": 0, "y": 0}, "config": {}},
+            {
+                "id": "agent", "kind": "agent", "position": {"x": 1, "y": 0},
+                "config": {"provider": "mock", "input_mapping": {"files": "$run.project_files"}},
+            },
+            {"id": "end", "kind": "end", "position": {"x": 2, "y": 0}, "config": {}},
+        ],
+        "edges": [
+            {"id": "e1", "source": "start", "port": "next", "target": "agent"},
+            {"id": "e2", "source": "agent", "port": "next", "target": "end"},
+        ],
+    }
+    project_files = [
+        {"path": f"src/file-{index}.py", "content": "x" * (100 * 1024) if index == 0 else "x"}
+        for index in range(51)
+    ]
+    with TestClient(app) as client:
+        response = client.post("/api/runs", json={
+            "workflow": workflow,
+            "requirement": "Read the complete selected project files",
+            "project_files": project_files,
+        })
+        assert response.status_code == 202, response.text
+        run = wait_for_status(client, response.json()["id"], "completed")
+        agent = next(item for item in run["node_runs"] if item["node_id"] == "agent")
+        received = agent["input"]["mapped"]["files"]
+        assert len(received) == 51
+        assert received[0]["content"] == project_files[0]["content"]
+
+    from app.run_manager import RunManager
+
+    changes = RunManager._project_changes(
+        [
+            {"path": f"generated/file-{index}.txt", "content": "y" * (5 * 1024)}
+            for index in range(51)
+        ],
+        {"project_files": []},
+    )
+    assert len(changes) == 51
+    assert sum(len(change["proposed_content"].encode("utf-8")) for change in changes) > 200 * 1024
+
+    new_file_without_context = RunManager._project_changes(
+        [{"path": "src/new-module.py", "content": "updated"}],
+        {"project_files": []},
+    )[0]
+    assert new_file_without_context["is_new"] is True
+    assert new_file_without_context["original_content"] is None
+
+
+def test_workflow_project_context_accepts_hidden_dependency_secret_and_binary_paths():
+    workflow = {
+        "schema_version": 1,
+        "nodes": [
+            {"id": "start", "kind": "start", "position": {"x": 0, "y": 0}, "config": {}},
+            {"id": "agent", "kind": "agent", "position": {"x": 1, "y": 0}, "config": {"provider": "mock"}},
+            {"id": "end", "kind": "end", "position": {"x": 2, "y": 0}, "config": {}},
+        ],
+        "edges": [
+            {"id": "e1", "source": "start", "port": "next", "target": "agent"},
+            {"id": "e2", "source": "agent", "port": "next", "target": "end"},
+        ],
+    }
+    files = [
+        {"path": ".git/config", "content": "[core]\n"},
+        {"path": "node_modules/pkg/index.js", "content": "module.exports = 1"},
+        {"path": ".env", "content": "SECRET=value"},
+        {"path": "assets/image.bin", "content": "AAEC/w==", "encoding": "base64"},
+    ]
+    with TestClient(app) as client:
+        response = client.post("/api/runs", json={
+            "workflow": workflow,
+            "requirement": "Read the authorized directory",
+            "project_files": files,
+        })
+        assert response.status_code == 202, response.text
+        run = wait_for_status(client, response.json()["id"], "completed")
+        agent = next(item for item in run["node_runs"] if item["node_id"] == "agent")
+        assert agent["input"]["run"]["project_files"][-1]["encoding"] == "base64"
+
+    from app.run_manager import RunManager
+
+    changes = RunManager._project_changes(
+        [{"path": ".git/config", "content": "W2NvcmVdCg==", "encoding": "base64"}],
+        {"project_files": files[:1]},
+    )
+    assert changes[0]["encoding"] == "base64"
+    assert changes[0]["path"] == ".git/config"
+
+
 def test_condition_routes_using_a_mapped_json_value():
     workflow = {
         "schema_version": 1,
@@ -443,206 +646,6 @@ def test_workflow_versions_are_persisted_and_run_snapshot_is_immutable():
         detail = client.get(f"/api/runs/{created.json()['id']}").json()
         assert detail["workflow_version"] == 1
         assert detail["snapshot"]["nodes"][0]["config"] == {}
-
-
-def test_project_task_plan_uses_explicit_context_and_returns_reviewable_plan(monkeypatch):
-    from app import project_tasks
-
-    async def fake_call_model(provider_id, model_id, prompt, inputs):
-        assert provider_id == "provider-1"
-        assert model_id == "model-1"
-        assert inputs["project_files"] == [{"path": "src/main.py", "content": "print('hi')"}]
-        return {
-            "summary": "Add a greeting",
-            "tasks": [{"id": "task-1", "title": "Update greeting", "description": "Change the output", "files": ["src/main.py"]}],
-        }
-
-    monkeypatch.setattr(project_tasks, "_call_model", fake_call_model)
-    with TestClient(app) as client:
-        response = client.post("/api/project-tasks/plan", json={
-            "provider_id": "provider-1", "model_id": "model-1", "requirement": "Say hello",
-            "available_files": ["src/main.py", "src/helper.py"],
-            "files": [{"path": "src/main.py", "content": "print('hi')"}],
-        })
-    assert response.status_code == 200
-    assert response.json()["tasks"][0]["files"] == ["src/main.py"]
-
-
-def test_project_task_plan_rejects_existing_path_outside_project_inventory(monkeypatch):
-    from app import project_tasks
-
-    async def fake_call_model(provider_id, model_id, prompt, inputs):
-        return {
-            "summary": "Edit a file",
-            "tasks": [{"id": "task-1", "title": "Edit", "description": "Edit a file", "files": ["src/not-in-project.py"]}],
-        }
-
-    monkeypatch.setattr(project_tasks, "_call_model", fake_call_model)
-    with TestClient(app) as client:
-        response = client.post("/api/project-tasks/plan", json={
-            "provider_id": "provider-1", "model_id": "model-1", "requirement": "Edit",
-            "available_files": ["src/main.py"],
-            "files": [{"path": "src/main.py", "content": "print('hi')"}],
-        })
-    assert response.status_code == 502
-
-
-def test_project_task_plan_rejects_traversal_and_secret_files():
-    with TestClient(app) as client:
-        for path in ("../outside.py", ".env", "src/id_rsa", "config/client_secret.json", "C:/outside.py"):
-            response = client.post("/api/project-tasks/plan", json={
-                "provider_id": "provider-1", "model_id": "model-1", "requirement": "inspect",
-                "files": [{"path": path, "content": "secret"}],
-            })
-            assert response.status_code == 422
-
-
-def test_project_task_implementation_returns_diff_without_writing_files(monkeypatch):
-    from app import project_tasks
-
-    async def fake_call_model(provider_id, model_id, prompt, inputs):
-        return {"changes": [{"path": "src/main.py", "content": "print('hello')\n"}]}
-
-    monkeypatch.setattr(project_tasks, "_call_model", fake_call_model)
-    with TestClient(app) as client:
-        response = client.post("/api/project-tasks/implement-task", json={
-            "provider_id": "provider-1", "model_id": "model-1", "requirement": "Say hello",
-            "summary": "Add a greeting",
-            "task": {"id": "task-1", "title": "Update greeting", "description": "Change the output", "files": ["src/main.py"]},
-            "available_files": ["src/main.py"],
-            "files": [{"path": "src/main.py", "content": "print('hi')\n"}],
-        })
-    assert response.status_code == 200
-    change = response.json()["changes"][0]
-    assert change["original_content"] == "print('hi')\n"
-    assert change["proposed_content"] == "print('hello')\n"
-    assert "-print('hi')" in change["diff"]
-
-
-def test_project_task_implementation_can_propose_a_new_file(monkeypatch):
-    from app import project_tasks
-
-    async def fake_call_model(provider_id, model_id, prompt, inputs):
-        assert inputs["project_files"] == []
-        return {"changes": [{"path": "src/new_feature.py", "content": "def run():\n    return True\n"}]}
-
-    monkeypatch.setattr(project_tasks, "_call_model", fake_call_model)
-    with TestClient(app) as client:
-        response = client.post("/api/project-tasks/implement-task", json={
-            "provider_id": "provider-1", "model_id": "model-1", "requirement": "Add feature",
-            "summary": "Add feature", "available_files": ["src/main.py"], "files": [],
-            "task": {
-                "id": "task-1", "title": "Create feature", "description": "Add a module",
-                "files": [], "new_files": ["src/new_feature.py"],
-            },
-        })
-    assert response.status_code == 200
-    assert response.json()["changes"][0]["is_new"] is True
-
-
-def test_project_task_implementation_rejects_new_path_that_already_exists():
-    with TestClient(app) as client:
-        response = client.post("/api/project-tasks/implement-task", json={
-            "provider_id": "provider-1", "model_id": "model-1", "requirement": "Add feature",
-            "summary": "Add feature", "available_files": ["src/main.py", "src/new.py"], "files": [],
-            "task": {
-                "id": "task-1", "title": "Create feature", "description": "Add a module",
-                "files": [], "new_files": ["src/new.py"],
-            },
-        })
-    assert response.status_code == 422
-
-
-def test_project_task_review_returns_structured_findings_without_writing(monkeypatch):
-    from app import project_tasks
-
-    async def fake_call_model(provider_id, model_id, prompt, inputs):
-        assert provider_id == "review-provider"
-        assert model_id == "review-model"
-        assert inputs["proposed_changes"][0]["proposed_content"] == "print('hello')\n"
-        return {
-            "verdict": "concerns",
-            "summary": "输出已更新，但缺少覆盖空输入的测试。",
-            "findings": [{
-                "severity": "warning", "title": "缺少回归测试",
-                "detail": "建议补充对该输出的断言。", "path": "src/main.py",
-            }],
-        }
-
-    monkeypatch.setattr(project_tasks, "_call_model", fake_call_model)
-    with TestClient(app) as client:
-        response = client.post("/api/project-tasks/review", json={
-            "provider_id": "review-provider", "model_id": "review-model",
-            "requirement": "Say hello", "summary": "Add a greeting",
-            "context_files": [{"path": "README.md", "content": "A small CLI project"}],
-            "tasks": [{
-                "id": "task-1", "title": "Update greeting", "description": "Change output",
-                "files": ["src/main.py"], "new_files": [],
-            }],
-            "changes": [{
-                "path": "src/main.py", "original_content": "print('hi')\n",
-                "proposed_content": "print('hello')\n", "is_new": False,
-            }],
-        })
-
-    assert response.status_code == 200
-    assert response.json()["verdict"] == "concerns"
-    assert response.json()["findings"][0]["path"] == "src/main.py"
-
-
-def test_project_task_review_rejects_finding_for_unmodified_path(monkeypatch):
-    from app import project_tasks
-
-    async def fake_call_model(provider_id, model_id, prompt, inputs):
-        return {
-            "verdict": "changes_requested", "summary": "检查到问题。",
-            "findings": [{
-                "severity": "blocking", "title": "未知文件", "detail": "不在提案中的文件。",
-                "path": "src/other.py",
-            }],
-        }
-
-    monkeypatch.setattr(project_tasks, "_call_model", fake_call_model)
-    with TestClient(app) as client:
-        response = client.post("/api/project-tasks/review", json={
-            "provider_id": "review-provider", "model_id": "review-model",
-            "requirement": "Change output", "summary": "Update output", "context_files": [],
-            "tasks": [{
-                "id": "task-1", "title": "Update", "description": "Edit output",
-                "files": ["src/main.py"], "new_files": [],
-            }],
-            "changes": [{
-                "path": "src/main.py", "original_content": "old",
-                "proposed_content": "new", "is_new": False,
-            }],
-        })
-
-    assert response.status_code == 502
-
-
-def test_project_task_plan_can_start_from_empty_text_file_inventory(monkeypatch):
-    from app import project_tasks
-
-    async def fake_call_model(provider_id, model_id, prompt, inputs):
-        assert inputs["project_files"] == []
-        return {
-            "summary": "Create the initial module",
-            "tasks": [{
-                "id": "task-1", "title": "Create module", "description": "Add entry point",
-                "files": [], "new_files": ["src/main.py"],
-            }],
-        }
-
-    monkeypatch.setattr(project_tasks, "_call_model", fake_call_model)
-    with TestClient(app) as client:
-        response = client.post("/api/project-tasks/plan", json={
-            "provider_id": "planner-provider", "model_id": "planner-model",
-            "requirement": "Create a small Python entry point",
-            "available_files": [], "files": [],
-        })
-
-    assert response.status_code == 200
-    assert response.json()["tasks"][0]["new_files"] == ["src/main.py"]
 
 
 def test_workflow_manager_can_list_versions_and_rename_without_creating_a_version():

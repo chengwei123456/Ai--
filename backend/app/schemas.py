@@ -1,3 +1,5 @@
+from base64 import b64decode
+from binascii import Error as Base64Error
 from typing import Literal
 from urllib.parse import urlsplit, urlunsplit
 
@@ -9,6 +11,8 @@ from pydantic import (
     field_validator,
     model_validator,
 )
+
+from app.project_access import validate_workspace_path
 
 
 def normalize_provider_url(value: str) -> str:
@@ -119,7 +123,7 @@ class Node(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     id: str = Field(min_length=1, max_length=120)
-    kind: Literal["start", "agent", "approval", "browser_test", "condition", "retry", "end"]
+    kind: Literal["start", "agent", "approval", "browser_test", "project_apply", "condition", "retry", "end"]
     position: Position
     config: dict[str, object] = Field(default_factory=dict)
 
@@ -155,6 +159,28 @@ class WorkflowRenameRequest(BaseModel):
     name: str = Field(min_length=1, max_length=120)
 
 
+class RunProjectFile(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    path: str = Field(min_length=1)
+    content: str
+    encoding: Literal["utf-8", "base64"] = "utf-8"
+
+    @field_validator("path")
+    @classmethod
+    def safe_path(cls, value: str) -> str:
+        return validate_workspace_path(value)
+
+    @model_validator(mode="after")
+    def validate_binary_content(self):
+        if self.encoding == "base64":
+            try:
+                b64decode(self.content, validate=True)
+            except (Base64Error, ValueError) as exc:
+                raise ValueError("base64 项目文件内容格式无效") from exc
+        return self
+
+
 class RunCreateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -167,14 +193,17 @@ class RunCreateRequest(BaseModel):
         min_length=1,
         max_length=8000,
     )
+    project_files: list[RunProjectFile] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def require_workflow_reference_or_snapshot(self):
         # 两种启动方式二选一：引用已保存版本，或直接提交当前画布快照。
         if (self.workflow_id is None) == (self.workflow is None):
             raise ValueError("workflow_id 与 workflow 必须且只能提供一个")
+        paths = [file.path for file in self.project_files]
+        if len(paths) != len(set(paths)):
+            raise ValueError("项目上下文中存在重复路径")
         return self
-
 
 class ApprovalDecision(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -190,23 +219,3 @@ class ApprovalDecision(BaseModel):
         ):
             raise ValueError("验收条目长度必须在 1 到 500 个字符之间")
         return self
-
-
-class ImplementationProposal(BaseModel):
-    """开发角色唯一允许交给实验页面的配置；不会执行模型生成的代码。"""
-
-    model_config = ConfigDict(extra="forbid")
-
-    duration_ms: int = Field(default=3000, ge=300, le=15000)
-    restart_on_click: bool = False
-    max_visible: int = Field(default=1, ge=1, le=1)
-    reason: str = Field(default="", max_length=1000)
-
-
-class RequirementSpec(BaseModel):
-    """产品角色将自然语言需求整理成可审阅的验收清单。"""
-
-    model_config = ConfigDict(extra="forbid")
-
-    summary: str = Field(min_length=1, max_length=500)
-    acceptance_criteria: list[str] = Field(min_length=1, max_length=20)

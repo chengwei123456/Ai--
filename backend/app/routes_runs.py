@@ -38,6 +38,7 @@ async def create_run(body: RunCreateRequest, request: Request):
             workflow_version=workflow_version,
             name=body.name,
             requirement=body.requirement,
+            project_files=[file.model_dump(exclude_none=True, exclude_defaults=True) for file in body.project_files],
         )
     except GraphValidationError as exc:
         raise HTTPException(status_code=422, detail=exc.errors) from exc

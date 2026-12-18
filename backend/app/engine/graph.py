@@ -120,6 +120,8 @@ def validate_graph(workflow: Workflow) -> None:
                 errors.append(f"判断节点 {node.id} 的 condition_field 不能为空")
         if node.kind == "browser_test" and "proposal" not in mapping:
             errors.append(f"浏览器测试节点 {node.id} 需要映射 proposal 输入")
+        if node.kind == "project_apply" and "changes" not in mapping:
+            errors.append(f"项目文件写回节点 {node.id} 需要映射 changes 输入")
         ancestors = _walk([node.id], incoming, reverse=True) - {node.id}
         for input_name, source in mapping.items():
             if not isinstance(input_name, str) or not input_name.strip():
@@ -129,7 +131,7 @@ def validate_graph(workflow: Workflow) -> None:
                 errors.append(f"节点 {node.id} 的输入映射 {input_name} 必须是路径字符串")
                 continue
             parts = source.removeprefix("$").split(".")
-            if len(parts) == 2 and parts[0] == "run" and parts[1] in {"id", "requirement"}:
+            if len(parts) == 2 and parts[0] == "run" and parts[1] in {"id", "requirement", "project_files"}:
                 continue
             if len(parts) >= 4 and parts[0] == "nodes" and parts[2] in {"input", "output"}:
                 source_node = parts[1]

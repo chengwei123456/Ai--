@@ -1,8 +1,11 @@
 """管理本机单进程运行任务、审批闸门、取消状态和持久化事件通知。"""
 
 import asyncio
+import difflib
 import json
 import logging
+from base64 import b64decode
+from binascii import Error as Base64Error
 from collections import defaultdict
 from typing import Any
 from uuid import uuid4
@@ -14,6 +17,7 @@ from app.engine.agents import AgentExecutionError, AgentProvider
 from app.engine.browser import BrowserExecutionError, run_browser_suite
 from app.engine.graph import next_step, validate_graph
 from app.models import EventRecord, NodeRunRecord, RunRecord, utc_now
+from app.project_access import validate_workspace_path
 from app.schemas import Workflow
 
 logger = logging.getLogger(__name__)
@@ -38,6 +42,7 @@ class RunManager:
         self.tasks: dict[str, asyncio.Task[None]] = {}
         self.approvals: dict[str, asyncio.Future[bool]] = {}
         self.approval_edits: dict[str, list[str]] = {}
+        self.project_inputs: dict[str, dict[str, Any]] = {}
         self.locks: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
         self.conditions: defaultdict[str, asyncio.Condition] = defaultdict(asyncio.Condition)
         self.agent_provider = AgentProvider()
@@ -89,6 +94,7 @@ class RunManager:
         workflow_version: int | None,
         name: str,
         requirement: str,
+        project_files: list[dict[str, str]] | None = None,
     ) -> RunRecord:
         validate_graph(workflow)
         run_id = str(uuid4())
@@ -105,6 +111,7 @@ class RunManager:
         async with SessionFactory() as session:
             session.add(record)
             await session.commit()
+        self.project_inputs[run_id] = {"project_files": project_files or []}
         await self.emit(run_id, "run.started", {"status": "queued", "name": name})
         self.tasks[run_id] = asyncio.create_task(self._run(run_id), name=f"agentcanvas:{run_id}")
         return record
@@ -241,6 +248,7 @@ class RunManager:
         finally:
             self.approvals.pop(run_id, None)
             self.approval_edits.pop(run_id, None)
+            self.project_inputs.pop(run_id, None)
 
     async def _execute(self, run_id: str) -> None:
         async with SessionFactory() as session:
@@ -254,7 +262,11 @@ class RunManager:
         by_id = {node.id: node for node in workflow.nodes}
         start_id = next(node.id for node in workflow.nodes if node.kind == "start")
         context: dict[str, Any] = {
-            "run": {"id": run_id, "requirement": requirement},
+            "run": {
+                "id": run_id,
+                "requirement": requirement,
+                **self.project_inputs.get(run_id, {"project_files": []}),
+            },
             "nodes": {},
         }
         attempts: defaultdict[str, int] = defaultdict(int)
@@ -306,10 +318,17 @@ class RunManager:
                     inputs=agent_inputs,
                     config=node.config,
                 )
-            elif node.kind == "approval":
-                approved = await self._wait_for_approval(run_id, node.id, node_input)
+            elif node.kind in {"approval", "project_apply"}:
+                approval_spec = node_input
+                if node.kind == "project_apply":
+                    changes = self._project_changes(node_input["mapped"].get("changes"), context["run"])
+                    approval_spec = {
+                        "summary": f"确认写回全部 {len(changes)} 个项目文件改动",
+                        "project_changes": changes,
+                    }
+                approved = await self._wait_for_approval(run_id, node.id, approval_spec)
                 data = {"approved": approved}
-                metadata = {"executor": "approval"}
+                metadata = {"executor": "project_apply" if node.kind == "project_apply" else "approval"}
                 if not approved:
                     output = {"data": data, "meta": metadata}
                     await self._complete_node(run_id, node.id, attempt, output, "rejected")
@@ -322,6 +341,8 @@ class RunManager:
                 edits = self.approval_edits.get(run_id)
                 if edits is not None:
                     data["acceptance_criteria"] = edits
+                if node.kind == "project_apply":
+                    data["applied_paths"] = [change["path"] for change in approval_spec["project_changes"]]
             elif node.kind == "browser_test":
                 proposal = node_input["mapped"].get("proposal")
                 if not isinstance(proposal, dict):
@@ -501,6 +522,53 @@ class RunManager:
             "upstream": upstream,
             "mapped": mapped,
         }
+
+    @staticmethod
+    def _project_changes(value: Any, run_input: dict[str, Any]) -> list[dict[str, Any]]:
+        if not isinstance(value, list) or not value:
+            raise AgentExecutionError("项目文件写回节点需要至少一项 changes")
+        originals = {file["path"]: file for file in run_input.get("project_files", [])}
+        changes: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for item in value:
+            if not isinstance(item, dict) or not isinstance(item.get("path"), str):
+                raise AgentExecutionError("项目文件改动必须包含 path 和 content")
+            content = item.get("content", item.get("proposed_content"))
+            if not isinstance(content, str):
+                raise AgentExecutionError("项目文件改动必须包含文本 content")
+            try:
+                path = validate_workspace_path(item["path"])
+            except ValueError as exc:
+                raise AgentExecutionError("项目文件改动包含不安全的路径") from exc
+            if path in seen:
+                raise AgentExecutionError("项目文件改动中存在重复路径")
+            seen.add(path)
+            is_new = path not in originals
+            original = originals.get(path)
+            encoding = item.get("encoding", original.get("encoding", "utf-8") if original else "utf-8")
+            if encoding not in {"utf-8", "base64"}:
+                raise AgentExecutionError("项目文件改动 encoding 必须是 utf-8 或 base64")
+            if encoding == "base64":
+                try:
+                    b64decode(content, validate=True)
+                except (Base64Error, ValueError) as exc:
+                    raise AgentExecutionError("base64 项目文件改动格式无效") from exc
+            original_content = original["content"] if original else None
+            original_encoding = original.get("encoding", "utf-8") if original else None
+            diff = "".join(difflib.unified_diff(
+                (original_content or "").splitlines(keepends=True), content.splitlines(keepends=True),
+                fromfile=f"a/{path}", tofile=f"b/{path}",
+            ))
+            changes.append({
+                "path": path,
+                "original_content": original_content,
+                "original_encoding": original_encoding,
+                "proposed_content": content,
+                "encoding": encoding,
+                "is_new": is_new,
+                "diff": diff,
+            })
+        return changes
 
     async def _fail_current_node(self, run_id: str, error: dict[str, Any]) -> None:
         """先把统一格式的错误写入当前节点记录，再结束整次运行。"""

@@ -1,4 +1,4 @@
-import { ChevronDown, FileJson2, History, MousePointer2, Sparkles, SquareTerminal, ArrowRight, Settings2, X, KeyRound } from 'lucide-react'
+import { ChevronDown, FileCode2, FileJson2, FolderOpen, History, MousePointer2, Sparkles, SquareTerminal, ArrowRight, Settings2, X, KeyRound } from 'lucide-react'
 import type { Dispatch, SetStateAction } from 'react'
 import { nodeMeta } from '../lib/workflow'
 import type { CanvasNode, NodeData, RunEvent } from '../types/workflow'
@@ -35,7 +35,16 @@ type NodeInspectorProps = {
   onExportJson: () => void
   onNotify: (message: string) => void
   onOpenModels: () => void
+  projectDirectoryName: string
+  onChooseProjectDirectory: () => void
 }
+
+const PROJECT_AGENT_PROMPT = [
+  '你是用户授权项目中的代码实现 Agent。根据 requirement 和 project_files 完成需求。',
+  '可修改或新增授权项目目录中的文件。文本文件使用 utf-8，二进制文件使用 base64。',
+  '不要声称运行了测试。仅返回 JSON 对象，格式为 {"changes":[{"path":"src/file.ts","content":"完整文件内容","encoding":"utf-8"}]}。',
+  'changes 只包含确实需要修改或新增的文件。二进制文件以 base64 返回并将 encoding 设为 base64，不要返回 Markdown。',
+].join('\n')
 
 export function NodeInspector({
   selected,
@@ -65,6 +74,8 @@ export function NodeInspector({
   onExportJson,
   onNotify,
   onOpenModels,
+  projectDirectoryName,
+  onChooseProjectDirectory,
 }: NodeInspectorProps) {
   const deleteSelected = () => {
     if (!selected) return
@@ -84,6 +95,7 @@ export function NodeInspector({
     }
     return [
       { value: '$run.requirement', label: '本次运行的需求' },
+      { value: '$run.project_files', label: '开始节点 · 项目文件上下文' },
       ...nodes.filter((node) => ancestors.has(node.id)).map((node) => ({
         value: `$nodes.${node.id}.output.data`,
         label: `${node.data.title} · 输出数据`,
@@ -106,6 +118,10 @@ export function NodeInspector({
         </div>
         <div className="inspector-description">{nodeMeta[selected.data.kind].description}</div>
         <div className="field-group"><label>节点名称</label><input className="field-input" value={selected.data.title} onChange={(event) => updateSelected({ title: event.target.value })} /></div>
+        {selected.data.kind === 'start' && <div className="field-group project-start-folder">
+          <label>项目目录</label>
+          <button className="project-folder-button" type="button" onClick={onChooseProjectDirectory}><FolderOpen size={13} />{projectDirectoryName || '选择项目文件夹'}</button>
+        </div>}
         {selected.data.kind === 'agent' && <>
           <div className="field-group"><label htmlFor="agent-provider">模型服务</label><div className="select-wrap"><select id="agent-provider" className="field-input" value={selected.data.provider === 'mock' ? 'mock' : String(selected.data.model_provider_id ?? '')} onChange={(event) => {
             const providerId = event.target.value
@@ -121,6 +137,14 @@ export function NodeInspector({
           {selected.data.provider !== 'mock' && <div className="field-group"><label htmlFor="agent-model">模型</label><div className="select-wrap"><select id="agent-model" className="field-input" value={String(selected.data.model_id ?? '')} onChange={(event) => updateSelected({ model_id: event.target.value })} disabled={!modelProviders.find((item) => item.id === selected.data.model_provider_id)?.models.length}><option value="">选择模型</option>{modelProviders.find((item) => item.id === selected.data.model_provider_id)?.models.map((model) => <option key={model} value={model}>{model}</option>)}</select><ChevronDown size={14} /></div></div>}
           <div className="field-group"><label htmlFor="agent-temperature">Temperature</label><input id="agent-temperature" className="field-input" type="number" min="0" max="2" step="0.1" value={Number(selected.data.temperature ?? 0.2)} onChange={(event) => updateSelected({ temperature: Math.max(0, Math.min(2, Number(event.target.value))) })} /></div>
           <div className="field-group"><label htmlFor="agent-prompt">系统提示词</label><textarea id="agent-prompt" className="field-input prompt-input" value={String(selected.data.prompt ?? '')} onChange={(event) => updateSelected({ prompt: event.target.value })} rows={5} /><small className="field-hint"><Sparkles size={12} />Agent 输出必须是 JSON 对象，供后续节点继续处理。</small></div>
+          <button className="project-agent-preset" type="button" onClick={() => updateSelected({
+            prompt: PROJECT_AGENT_PROMPT,
+            input_mapping: {
+              ...(selected.data.input_mapping && typeof selected.data.input_mapping === 'object' ? selected.data.input_mapping as Record<string, string> : {}),
+              requirement: '$run.requirement',
+              project_files: '$run.project_files',
+            },
+          })}><FileCode2 size={13} />配置为项目代码 Agent</button>
           <NodeInputMappingEditor
             mapping={selected.data.input_mapping && typeof selected.data.input_mapping === 'object' ? selected.data.input_mapping as Record<string, string> : {}}
             sources={mappingSources}
@@ -144,6 +168,7 @@ export function NodeInspector({
         </div>}
         {selected.data.kind === 'retry' && <div className="field-group"><label>最大重试次数</label><div className="stepper"><button onClick={() => updateSelected({ max_retries: Math.max(0, Number(selected.data.max_retries ?? 2) - 1) })}>−</button><span>{selected.data.max_retries ?? 2}</span><button onClick={() => updateSelected({ max_retries: Math.min(5, Number(selected.data.max_retries ?? 2) + 1) })}>+</button></div><small className="field-hint">达到上限后转入人工处理</small></div>}
         {selected.data.kind === 'browser_test' && <div className="field-group"><label>测试输入</label><small className="field-hint">通过输入映射提供 proposal 对象，执行结果会进入该节点的标准输出。</small></div>}
+        {selected.data.kind === 'project_apply' && <div className="field-group"><small className="field-hint">将 changes 映射到上游 Agent 输出的文件改动列表。每项格式为 {`{"path":"src/file.ts","content":"完整的新文件内容"}`}。运行时会自动写入开始节点授权的项目目录。</small></div>}
         {selected.data.kind === 'approval' && <div className="field-group"><label>审批策略</label><div className="select-wrap"><select className="field-input" defaultValue="required"><option value="required">必须人工确认</option><option value="optional">可跳过审批</option></select><ChevronDown size={14} /></div></div>}
         <div className="inspector-divider" />
         <div className="node-meta"><span>节点 ID</span><code>{selected.id.slice(0, 18)}</code></div>

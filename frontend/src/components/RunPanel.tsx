@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { AlertCircle, Check, CheckCircle2, Clock3, Play, ShieldCheck, Square, SquareTerminal } from 'lucide-react'
+import { AlertCircle, Check, CheckCircle2, Clock3, FileCode2, Play, ShieldCheck, Square, SquareTerminal } from 'lucide-react'
 import type { ApprovalRequest, RunStatus } from '../lib/api'
 import type { RunEvent } from '../types/workflow'
 
@@ -38,6 +38,7 @@ export function RunPanel({
   onDecision,
 }: RunPanelProps) {
   const [criteriaEdit, setCriteriaEdit] = useState<{ nodeId: string; value: string } | null>(null)
+  const projectChanges = approval?.spec?.project_changes ?? []
   const criteriaText = approval && criteriaEdit?.nodeId === approval.node_id
     ? criteriaEdit.value
     : approval?.spec?.acceptance_criteria?.join('\n') ?? ''
@@ -67,12 +68,18 @@ export function RunPanel({
     {approval && <section className="approval-box">
       <div className="approval-title"><ShieldCheck size={15} /><b>等待人工审批</b></div>
       {approval.spec?.summary && <p>{approval.spec.summary}</p>}
-      {approval.spec && !approval.spec.summary && <pre className="approval-input">{JSON.stringify(approval.spec, null, 2)}</pre>}
+      {projectChanges.length > 0 && <div className="approval-project-changes">
+        {projectChanges.map((change) => <details className="approval-project-change" key={change.path}>
+          <summary><FileCode2 size={13} /><span>{change.path}</span><small>{change.is_new ? '新建' : '修改'}</small></summary>
+          <pre>{(change.diff || '(文件内容没有变化)').split(/(?<=\n)/).map((line, index) => <span className={line.startsWith('+') && !line.startsWith('+++') ? 'diff-added' : line.startsWith('-') && !line.startsWith('---') ? 'diff-removed' : line.startsWith('@@') ? 'diff-hunk' : ''} key={`${index}-${line.slice(0, 12)}`}>{line}</span>)}</pre>
+        </details>)}
+      </div>}
+      {approval.spec && !approval.spec.summary && projectChanges.length === 0 && <pre className="approval-input">{JSON.stringify(approval.spec, null, 2)}</pre>}
       <label htmlFor="approval-criteria">补充信息（每行一项，可留空）</label>
       <textarea id="approval-criteria" rows={5} value={criteriaText} onChange={(event) => setCriteriaEdit({ nodeId: approval.node_id, value: event.target.value })} />
       <div className="approval-actions">
         <button className="button button-quiet-light" onClick={() => onDecision('reject', criteria)} disabled={decisionBusy}>驳回</button>
-        <button className="button button-run" onClick={() => onDecision('approve', criteria)} disabled={decisionBusy || Boolean(approval.spec?.acceptance_criteria && criteria.length === 0)}><Check size={13} />{decisionBusy ? '提交中' : '通过并继续'}</button>
+        <button className="button button-run" onClick={() => onDecision('approve', criteria)} disabled={decisionBusy || Boolean(approval.spec?.acceptance_criteria && criteria.length === 0)}><Check size={13} />{decisionBusy ? '处理中' : projectChanges.length ? `写回全部 ${projectChanges.length} 个文件并继续` : '通过并继续'}</button>
       </div>
     </section>}
 

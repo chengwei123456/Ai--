@@ -6,6 +6,7 @@ export const workflowNodeTypes: NodeTypes = {
   agent: WorkflowNode,
   approval: WorkflowNode,
   browser_test: WorkflowNode,
+  project_apply: WorkflowNode,
   condition: WorkflowNode,
   retry: WorkflowNode,
   end: WorkflowNode,

@@ -10,9 +10,9 @@ import { NodePalette } from './components/NodePalette'
 import { WorkflowCanvas } from './components/WorkflowCanvas'
 import { WorkflowManager } from './components/WorkflowManager'
 import { ModelProviderManager } from './components/ModelProviderManager'
-import { ProjectTaskWorkspace } from './components/ProjectTaskWorkspace'
 import { cancelRun, checkApiHealth, createRun, decideRun, getRun, listModelProviders, listRuns, saveWorkflow, subscribeToRun, validateWorkflow, type ApprovalRequest, type ModelProvider, type RunStatus, type RunStreamEvent, type RunSummary, type SavedWorkflow } from './lib/api'
 import { DRAFT_KEY, initialWorkflow, loadWorkflow, makeEdge, makeNode, nodeMeta, parseWorkflow, serializeWorkflow, validateWorkflowData } from './lib/workflow'
+import { applyProjectChanges, chooseProjectDirectory as pickProjectDirectory, readProjectFiles, type ProjectDirectoryHandle, type ProjectFileChange } from './lib/projectFiles'
 import type { CanvasNode, NodeData, NodeKind, RunEvent } from './types/workflow'
 
 const WORKFLOW_ID_KEY = 'agent-canvas:workflow-id:v2'
@@ -31,12 +31,25 @@ function eventTone(type: string): RunEvent['tone'] {
   return 'neutral'
 }
 
+function matchesProjectChanges(nodeInput: Record<string, unknown>, changes: ProjectFileChange[]) {
+  const mapped = nodeInput.mapped
+  if (typeof mapped !== 'object' || mapped === null || !Array.isArray((mapped as Record<string, unknown>).changes)) return false
+  const source = (mapped as Record<string, unknown>).changes as unknown[]
+  return source.length === changes.length && source.every((item, index) => {
+    if (typeof item !== 'object' || item === null) return false
+    const record = item as Record<string, unknown>
+    return record.path === changes[index].path
+      && (record.content ?? record.proposed_content) === changes[index].proposed_content
+      && (record.encoding ?? changes[index].original_encoding ?? 'utf-8') === changes[index].encoding
+  })
+}
+
 export default function App() {
   const [initial] = useState(loadWorkflow)
   const [nodes, setNodes, onNodesChange] = useNodesState<CanvasNode>(initial.nodes)
   const [edges, setEdges, onEdgesChange] = useEdgesState<Edge>(initial.edges)
   const [flow, setFlow] = useState<ReactFlowInstance<CanvasNode, Edge> | null>(null)
-  const [selectedId, setSelectedId] = useState(initial.nodes.find((node) => node.data.kind === 'agent')?.id ?? initial.nodes[0]?.id ?? '')
+  const [selectedId, setSelectedId] = useState(initial.nodes.find((node) => node.data.kind === 'start')?.id ?? initial.nodes[0]?.id ?? '')
   const [activeTab, setActiveTab] = useState<'config' | 'runs'>('config')
   const [toast, setToast] = useState('')
   const [savedAt, setSavedAt] = useState(initial.restored ? '已恢复本地草稿' : '本地草稿已同步')
@@ -57,11 +70,14 @@ export default function App() {
   const [saving, setSaving] = useState(false)
   const [showWorkflowManager, setShowWorkflowManager] = useState(false)
   const [showModelManager, setShowModelManager] = useState(false)
-  const [activeWorkspace, setActiveWorkspace] = useState<'workflow' | 'project'>('workflow')
+  const [projectDirectory, setProjectDirectory] = useState<ProjectDirectoryHandle | null>(null)
+  const [projectDirectoryName, setProjectDirectoryName] = useState('')
   const [modelProviders, setModelProviders] = useState<ModelProvider[]>([])
   const closeModelManager = useCallback(() => setShowModelManager(false), [])
   const eventSourceClose = useRef<(() => void) | null>(null)
   const streamGeneration = useRef(0)
+  const runIdRef = useRef<string | null>(null)
+  const projectDirectoryRef = useRef<ProjectDirectoryHandle | null>(null)
   const workflowId = useRef(localStorage.getItem(WORKFLOW_ID_KEY) ?? undefined)
   const nodesRef = useRef(nodes)
   const edgesRef = useRef(edges)
@@ -91,6 +107,19 @@ export default function App() {
     setToast(message)
     window.setTimeout(() => setToast(''), 2800)
   }, [])
+
+  const chooseProjectFolder = useCallback(async () => {
+    try {
+      const directory = await pickProjectDirectory()
+      projectDirectoryRef.current = directory
+      setProjectDirectory(directory)
+      setProjectDirectoryName(directory.name)
+      notify('已授权项目目录完整读写权限')
+    } catch (error) {
+      if (error instanceof DOMException && error.name === 'AbortError') return
+      notify(error instanceof Error ? error.message : '读取项目目录失败')
+    }
+  }, [notify])
 
   const refreshRuns = useCallback(async () => {
     try {
@@ -151,10 +180,41 @@ export default function App() {
       detail = port === 'true' ? '判断结果：通过。' : port === 'false' ? '判断结果：失败，沿返工出口继续。' : '后端已沿此连线推进流程。'
     } else if (type === 'approval.required') {
       const spec = typeof payload.spec === 'object' && payload.spec !== null ? payload.spec as ApprovalRequest['spec'] : null
-      setApproval({ node_id: typeof payload.node_id === 'string' ? payload.node_id : '', spec })
       setRunStatus('waiting_approval')
-      title = '等待人工审批'
-      detail = spec?.summary ?? '检查该节点收到的输入并决定是否继续。'
+      const changes = Array.isArray(spec?.project_changes) ? spec.project_changes : []
+      const folder = projectDirectoryRef.current
+      if (changes.length > 0 && folder) {
+        setApproval(null)
+        setDecisionBusy(true)
+        title = '正在写回项目文件'
+        detail = `目录读写权限已授权，正在写入 ${changes.length} 个文件。`
+        void (async () => {
+          try {
+            const activeRunId = runIdRef.current
+            if (!activeRunId) throw new Error('当前工作流运行已结束')
+            const currentRun = await getRun(activeRunId)
+            const currentNode = [...currentRun.node_runs].reverse().find((item) => item.node_id === payload.node_id && item.status === 'running')
+            if (currentRun.status !== 'waiting_approval' || currentRun.current_node_id !== payload.node_id || !currentNode || !matchesProjectChanges(currentNode.input, changes)) {
+              setRunStatus(currentRun.status)
+              return
+            }
+            const paths = await applyProjectChanges(folder, changes)
+            const result = await decideRun(activeRunId, 'approve', [])
+            setRunStatus(result.status)
+            setApproval(null)
+            notify(`已将 ${paths.length} 个文件写入授权目录`)
+          } catch (error) {
+            setApproval({ node_id: typeof payload.node_id === 'string' ? payload.node_id : '', spec })
+            notify(error instanceof Error ? `自动写回失败，请检查改动后重试：${error.message}` : '自动写回失败，请检查改动后重试')
+          } finally {
+            setDecisionBusy(false)
+          }
+        })()
+      } else {
+        setApproval({ node_id: typeof payload.node_id === 'string' ? payload.node_id : '', spec })
+        title = '等待人工审批'
+        detail = spec?.summary ?? '检查该节点收到的输入并决定是否继续。'
+      }
     } else if (type === 'approval.decided') {
       const approved = payload.decision === 'approve'
       setRunStatus(approved ? 'running' : 'rejected')
@@ -198,7 +258,7 @@ export default function App() {
         error: payload.error,
       }, ...current].slice(0, 100)
     })
-  }, [refreshRuns, setNodes])
+  }, [notify, refreshRuns, setNodes])
 
   useEffect(() => {
     nodesRef.current = nodes
@@ -209,6 +269,7 @@ export default function App() {
     const generation = ++streamGeneration.current
     eventSourceClose.current?.()
     eventSourceClose.current = null
+    runIdRef.current = id
     setRunId(id)
     setRunStatus(knownRun?.status ?? 'queued')
     setElapsedSeconds(0)
@@ -390,6 +451,7 @@ export default function App() {
     if (!requirement.trim()) { notify('请填写本次需求'); return }
     setActiveTab('runs')
     setRunStatus('queued')
+    runIdRef.current = null
     setRunId(null)
     setElapsedSeconds(0)
     setEvents([])
@@ -397,7 +459,13 @@ export default function App() {
     setActiveEdgeId(null)
     setNodes((current) => current.map((node) => ({ ...node, data: { ...node.data, status: 'idle' } })))
     try {
-      const created = await createRun(draft, requirement.trim(), workflowName)
+      if (!projectDirectory && nodes.some((node) => node.data.kind === 'project_apply')) {
+        throw new Error('工作流包含项目文件写回节点，请先在开始节点选择项目文件夹')
+      }
+      const projectContext = projectDirectory
+        ? await readProjectFiles(projectDirectory)
+        : []
+      const created = await createRun(draft, requirement.trim(), workflowName, projectContext)
       setApiStatus('ok')
       await refreshRuns()
       void openRun(created.id)
@@ -407,7 +475,7 @@ export default function App() {
       setApiStatus('offline')
       notify(error instanceof Error ? error.message : '无法启动后端运行')
     }
-  }, [edges, nodes, notify, openRun, refreshRuns, requirement, running, setNodes, workflowName])
+  }, [edges, nodes, notify, openRun, projectDirectory, refreshRuns, requirement, running, setNodes, workflowName])
 
   const stopRun = useCallback(async () => {
     if (!runId) return
@@ -426,6 +494,10 @@ export default function App() {
     if (!runId) return
     setDecisionBusy(true)
     try {
+      if (decision === 'approve' && approval?.spec?.project_changes) {
+        if (!projectDirectory) throw new Error('请重新在开始节点选择项目文件夹后再确认写回')
+        await applyProjectChanges(projectDirectory, approval.spec.project_changes)
+      }
       const result = await decideRun(runId, decision, criteria)
       setRunStatus(result.status)
       setApproval(null)
@@ -435,13 +507,13 @@ export default function App() {
     } finally {
       setDecisionBusy(false)
     }
-  }, [notify, runId])
+  }, [approval, notify, projectDirectory, runId])
 
   const resetWorkflow = useCallback(() => {
     const next = initialWorkflow()
     setNodes(next.nodes)
     setEdges(next.edges)
-    setSelectedId(next.nodes.find((node) => node.data.kind === 'agent')?.id ?? '')
+    setSelectedId(next.nodes.find((node) => node.data.kind === 'start')?.id ?? '')
     setActiveEdgeId(null)
     notify('已恢复示例工作流')
   }, [notify, setEdges, setNodes])
@@ -464,19 +536,10 @@ export default function App() {
       onRun={startRun}
       onCancel={stopRun}
       onToggleHistory={() => setShowHistory((value) => !value)}
-      onManageWorkflow={() => activeWorkspace === 'project' ? setActiveWorkspace('workflow') : setShowWorkflowManager(true)}
-      projectMode={activeWorkspace === 'project'}
+      onManageWorkflow={() => setShowWorkflowManager(true)}
     />
-    <div className={`workspace ${activeWorkspace === 'project' ? 'workspace-project' : ''}`}>
-      <div className={`project-view ${activeWorkspace !== 'project' ? 'is-hidden' : ''}`}><ProjectTaskWorkspace
-        providers={modelProviders}
-        onBack={() => setActiveWorkspace('workflow')}
-        onOpenModels={() => setShowModelManager(true)}
-      /></div>
-      {activeWorkspace === 'workflow' && <>
+    <div className="workspace">
       <NodePalette
-        activeWorkspace={activeWorkspace}
-        onOpenProjectTasks={() => setActiveWorkspace('project')}
         onCreateNode={(kind) => createNode(kind)}
         onRestoreExample={resetWorkflow}
         onOpenRuns={() => setActiveTab('runs')}
@@ -532,8 +595,9 @@ export default function App() {
         onExportJson={exportJson}
         onNotify={notify}
         onOpenModels={() => setShowModelManager(true)}
+        projectDirectoryName={projectDirectoryName}
+        onChooseProjectDirectory={() => void chooseProjectFolder()}
       />
-      </>}
     </div>
     <WorkflowManager
       open={showWorkflowManager}
