@@ -49,6 +49,25 @@ class RunManager:
                 select(RunRecord).where(RunRecord.status.in_(["queued", "running", "waiting_approval"]))
             )
             for run in result:
+                interrupted_error = {
+                    "code": "RunInterrupted",
+                    "message": "服务进程重启，节点执行未自动恢复",
+                    "retryable": True,
+                }
+                if run.current_node_id:
+                    active = await session.scalar(
+                        select(NodeRunRecord)
+                        .where(
+                            NodeRunRecord.run_id == run.id,
+                            NodeRunRecord.node_id == run.current_node_id,
+                            NodeRunRecord.status == "running",
+                        )
+                        .order_by(NodeRunRecord.row_id.desc())
+                    )
+                    if active is not None:
+                        active.status = "interrupted"
+                        active.error = to_json(interrupted_error)
+                        active.completed_at = utc_now()
                 run.status = "interrupted"
                 run.updated_at = utc_now()
                 session.add(
@@ -206,11 +225,19 @@ class RunManager:
             # cancel() 已持久化终态；此处故意不再写状态，防止覆盖它。
             raise
         except TimeoutError:
-            await self._finish(run_id, "manual", "run.timeout", {"reason": "运行超过 20 分钟上限"})
+            error = {"code": "TimeoutError", "message": "运行超过 20 分钟上限", "retryable": True}
+            await self._fail_current_node(run_id, error)
+            await self._finish(run_id, "manual", "run.timeout", {"reason": error["message"], "error": error})
         except Exception as exc:
             logger.exception("Workflow run %s failed", run_id)
             safe_error = str(exc) if isinstance(exc, (AgentExecutionError, BrowserExecutionError)) else type(exc).__name__
-            await self._finish(run_id, "failed", "run.failed", {"error": safe_error})
+            error = {
+                "code": type(exc).__name__,
+                "message": safe_error,
+                "retryable": False,
+            }
+            await self._fail_current_node(run_id, error)
+            await self._finish(run_id, "failed", "run.failed", {"error": error})
         finally:
             self.approvals.pop(run_id, None)
             self.approval_edits.pop(run_id, None)
@@ -226,7 +253,10 @@ class RunManager:
 
         by_id = {node.id: node for node in workflow.nodes}
         start_id = next(node.id for node in workflow.nodes if node.kind == "start")
-        context: dict[str, Any] = {"requirement": requirement, "approved_spec": None, "proposal": None, "feedback": []}
+        context: dict[str, Any] = {
+            "run": {"id": run_id, "requirement": requirement},
+            "nodes": {},
+        }
         attempts: defaultdict[str, int] = defaultdict(int)
         retry_counts: defaultdict[str, int] = defaultdict(int)
         current_id: str | None = start_id
@@ -236,77 +266,116 @@ class RunManager:
             node = by_id[current_id]
             attempts[node.id] += 1
             attempt = attempts[node.id]
-            node_input = self._node_input(node.kind, context)
+            try:
+                node_input = self._node_input(workflow, node, attempt, context)
+            except Exception:
+                incoming_ids = {edge.source for edge in workflow.edges if edge.target == node.id}
+                await self._set_current_node(
+                    run_id,
+                    node.id,
+                    node.kind,
+                    attempt,
+                    {
+                        "run": context["run"],
+                        "node": {"id": node.id, "kind": node.kind, "attempt": attempt},
+                        "upstream": {
+                            source_id: context["nodes"][source_id]["output"]
+                            for source_id in incoming_ids
+                            if source_id in context["nodes"]
+                        },
+                        "mapped": {},
+                    },
+                )
+                raise
             await self._set_current_node(run_id, node.id, node.kind, attempt, node_input)
-            await self.emit(run_id, "node.started", {"node_id": node.id, "kind": node.kind, "attempt": attempt})
+            await self.emit(
+                run_id,
+                "node.started",
+                {"node_id": node.id, "kind": node.kind, "attempt": attempt, "input": node_input},
+            )
 
             if node.kind == "start":
-                output: dict[str, Any] = {"requirement": requirement}
+                data: dict[str, Any] = {"requirement": requirement}
+                metadata: dict[str, Any] = {"executor": "start"}
             elif node.kind == "agent":
-                role = str(node.config.get("role", "developer"))
-                output, model_id = await self.agent_provider.run(
-                    role=role,
-                    requirement=requirement,
-                    approved_spec=context["approved_spec"],
-                    feedback=context["feedback"],
+                agent_inputs = node_input["mapped"] or {
+                    "requirement": requirement,
+                    "upstream": node_input["upstream"],
+                }
+                data, metadata = await self.agent_provider.run(
+                    inputs=agent_inputs,
                     config=node.config,
                 )
-                output["model_id"] = model_id
-                if role == "product":
-                    context["approved_spec"] = output
-                elif role == "developer":
-                    context["proposal"] = output
             elif node.kind == "approval":
-                approved = await self._wait_for_approval(run_id, node.id, context["approved_spec"])
-                output = {"approved": approved}
+                approved = await self._wait_for_approval(run_id, node.id, node_input)
+                data = {"approved": approved}
+                metadata = {"executor": "approval"}
                 if not approved:
+                    output = {"data": data, "meta": metadata}
                     await self._complete_node(run_id, node.id, attempt, output, "rejected")
-                    await self.emit(run_id, "node.completed", {"node_id": node.id, "attempt": attempt, "status": "rejected"})
+                    await self.emit(
+                        run_id,
+                        "node.completed",
+                        {"node_id": node.id, "attempt": attempt, "status": "rejected", "output": output},
+                    )
                     return
                 edits = self.approval_edits.get(run_id)
-                if edits is not None and context["approved_spec"] is not None:
-                    context["approved_spec"]["acceptance_criteria"] = edits
-                    output["acceptance_criteria"] = edits
+                if edits is not None:
+                    data["acceptance_criteria"] = edits
             elif node.kind == "browser_test":
-                if context["proposal"] is None:
-                    raise AgentExecutionError("浏览器测试节点没有收到开发 Agent 的结构化配置")
-                output = await run_browser_suite(context["proposal"], run_id, attempt)
-                context["last_test"] = output
-                context["feedback"] = output["failures"]
+                proposal = node_input["mapped"].get("proposal")
+                if not isinstance(proposal, dict):
+                    raise AgentExecutionError("浏览器测试节点需要在输入映射中提供 proposal 对象")
+                data = await run_browser_suite(proposal, run_id, attempt)
+                metadata = {"executor": "playwright"}
             elif node.kind == "condition":
-                last_test = context.get("last_test")
-                if not isinstance(last_test, dict):
-                    raise AgentExecutionError("结果判断节点没有可用的浏览器测试结果")
-                output = {"passed": bool(last_test.get("passed")), "failure_count": len(last_test.get("failures", []))}
+                field = str(node.config.get("condition_field", "value"))
+                if field not in node_input["mapped"]:
+                    raise AgentExecutionError(f"判断节点缺少映射输入：{field}")
+                actual = node_input["mapped"][field]
+                expected = node.config.get("condition_value", True)
+                operator = str(node.config.get("condition_operator", "equals"))
+                passed = _compare(actual, operator, expected)
+                data = {"passed": passed, "actual": actual, "expected": expected, "operator": operator}
+                metadata = {"executor": "condition"}
             elif node.kind == "retry":
                 configured_limit = node.config.get("max_retries", 0)
                 if isinstance(configured_limit, bool) or not isinstance(configured_limit, int):
                     raise AgentExecutionError(f"重试节点 {node.id} 的 max_retries 配置无效")
                 maximum = configured_limit
                 if retry_counts[node.id] >= maximum:
-                    output = {"retry_limit": maximum, "retries_used": retry_counts[node.id], "exhausted": True}
+                    data = {"retry_limit": maximum, "retries_used": retry_counts[node.id], "exhausted": True}
+                    output = {"data": data, "meta": {"executor": "retry"}}
                     await self._complete_node(run_id, node.id, attempt, output)
-                    await self.emit(run_id, "node.completed", {"node_id": node.id, "attempt": attempt, "output": output})
-                    await self._finish(run_id, "manual", "run.manual", {"reason": "已达到有限重试上限", **output})
+                    await self.emit(
+                        run_id, "node.completed", {"node_id": node.id, "attempt": attempt, "output": output}
+                    )
+                    await self._finish(run_id, "manual", "run.manual", {"reason": "已达到有限重试上限", **data})
                     return
                 retry_counts[node.id] += 1
-                output = {"retry_limit": maximum, "retries_used": retry_counts[node.id], "exhausted": False}
+                data = {"retry_limit": maximum, "retries_used": retry_counts[node.id], "exhausted": False}
+                metadata = {"executor": "retry"}
             elif node.kind == "end":
-                output = {"delivered": True, "proposal": context["proposal"], "test": context.get("last_test")}
+                data = {"delivered": True, "inputs": node_input["mapped"]}
+                metadata = {"executor": "end"}
             else:
                 raise AgentExecutionError(f"暂不支持的节点类型：{node.kind}")
 
             if await self._status(run_id) == "cancelled":
                 return
+            output = {"data": data, "meta": metadata}
             await self._complete_node(run_id, node.id, attempt, output)
-            await self.emit(run_id, "node.completed", {"node_id": node.id, "attempt": attempt, "output": output})
+            context["nodes"][node.id] = {"input": node_input, "output": output}
+            await self.emit(
+                run_id,
+                "node.completed",
+                {"node_id": node.id, "attempt": attempt, "output": output},
+            )
 
             if node.kind == "end":
                 await self._finish(run_id, "completed", "run.completed", {"node_id": node.id})
                 return
-            port = "true" if node.kind == "condition" and output["passed"] else (
-                "false" if node.kind == "condition" else "next"
-            )
+            port = ("true" if data["passed"] else "false") if node.kind == "condition" else "next"
             target_id = next_step(workflow, node.id, port)
             if target_id is None:
                 raise AgentExecutionError(f"节点 {node.id} 的出口 {port} 没有后继节点")
@@ -389,24 +458,23 @@ class RunManager:
     async def _finish(
         self, run_id: str, status: str, event_type: str, payload: dict[str, Any]
     ) -> None:
-        async with self.locks[run_id]:
-            async with SessionFactory() as session:
-                run = await session.get(RunRecord, run_id)
-                if run is None or run.status in TERMINAL_STATUSES:
-                    return
-                run.status = status
-                run.current_node_id = None
-                run.updated_at = utc_now()
-                run.last_seq += 1
-                session.add(
-                    EventRecord(
-                        run_id=run_id,
-                        seq=run.last_seq,
-                        type=event_type,
-                        payload_json=to_json(payload),
-                    )
+        async with self.locks[run_id], SessionFactory() as session:
+            run = await session.get(RunRecord, run_id)
+            if run is None or run.status in TERMINAL_STATUSES:
+                return
+            run.status = status
+            run.current_node_id = None
+            run.updated_at = utc_now()
+            run.last_seq += 1
+            session.add(
+                EventRecord(
+                    run_id=run_id,
+                    seq=run.last_seq,
+                    type=event_type,
+                    payload_json=to_json(payload),
                 )
-                await session.commit()
+            )
+            await session.commit()
         async with self.conditions[run_id]:
             self.conditions[run_id].notify_all()
 
@@ -415,18 +483,76 @@ class RunManager:
             run = await session.get(RunRecord, run_id)
             return run.status if run else None
 
-    def _node_input(self, kind: str, context: dict[str, Any]) -> dict[str, Any]:
-        if kind == "agent":
-            return {
-                "requirement": context["requirement"],
-                "approved_spec": context["approved_spec"],
-                "previous_test_feedback": context["feedback"],
-            }
-        if kind == "browser_test":
-            return {"proposal": context["proposal"], "fixed_cases": ["T1", "T2", "T3", "T4", "T5"]}
-        if kind == "condition":
-            return {"test": context.get("last_test")}
-        if kind == "approval":
-            return {"requirement_spec": context["approved_spec"]}
-        return {"context": kind}
+    def _node_input(self, workflow: Workflow, node: Any, attempt: int, context: dict[str, Any]) -> dict[str, Any]:
+        """为所有节点构造相同的可追踪输入封套，并解析用户配置的映射路径。"""
+        incoming_ids = {edge.source for edge in workflow.edges if edge.target == node.id}
+        upstream = {
+            source_id: context["nodes"][source_id]["output"]
+            for source_id in incoming_ids
+            if source_id in context["nodes"]
+        }
+        mapped = {
+            key: _resolve_path(source, context)
+            for key, source in node.config.get("input_mapping", {}).items()
+        }
+        return {
+            "run": context["run"],
+            "node": {"id": node.id, "kind": node.kind, "attempt": attempt},
+            "upstream": upstream,
+            "mapped": mapped,
+        }
+
+    async def _fail_current_node(self, run_id: str, error: dict[str, Any]) -> None:
+        """先把统一格式的错误写入当前节点记录，再结束整次运行。"""
+        async with SessionFactory() as session:
+            run = await session.get(RunRecord, run_id)
+            if run is None or run.current_node_id is None:
+                return
+            row = await session.scalar(
+                select(NodeRunRecord)
+                .where(
+                    NodeRunRecord.run_id == run_id,
+                    NodeRunRecord.node_id == run.current_node_id,
+                    NodeRunRecord.status == "running",
+                )
+                .order_by(NodeRunRecord.row_id.desc())
+            )
+            if row is None:
+                return
+            row.status = "failed"
+            row.error = to_json(error)
+            row.completed_at = utc_now()
+            node_id = row.node_id
+            await session.commit()
+        await self.emit(run_id, "node.failed", {"node_id": node_id, "error": error})
+
+
+def _resolve_path(path: str, context: dict[str, Any]) -> Any:
+    """解析 $run.requirement 或 $nodes.<节点ID>.output.data 形式的映射路径。"""
+    parts = path.removeprefix("$").split(".")
+    current: Any = context
+    for part in parts:
+        if isinstance(current, dict) and part in current:
+            current = current[part]
+        elif isinstance(current, list) and part.isdigit() and int(part) < len(current):
+            current = current[int(part)]
+        else:
+            raise AgentExecutionError(f"输入映射路径不存在：{path}")
+    return current
+
+
+def _compare(actual: Any, operator: str, expected: Any) -> bool:
+    """用有限且确定的运算符判断条件节点的输入。"""
+    operations = {
+        "equals": lambda: actual == expected,
+        "not_equals": lambda: actual != expected,
+        "truthy": lambda: bool(actual),
+        "contains": lambda: expected in actual,
+    }
+    if operator not in operations:
+        raise AgentExecutionError(f"不支持的判断运算符：{operator}")
+    try:
+        return bool(operations[operator]())
+    except TypeError as exc:
+        raise AgentExecutionError(f"判断运算符 {operator} 与输入类型不兼容") from exc
 

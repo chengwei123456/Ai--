@@ -1,12 +1,16 @@
-import { ChevronDown, FileJson2, FlaskConical, History, MousePointer2, Plus, Sparkles, SquareTerminal, ArrowLeft, ArrowRight, CheckCircle2, Settings2, X } from 'lucide-react'
+import { ChevronDown, FileJson2, History, MousePointer2, Sparkles, SquareTerminal, ArrowRight, Settings2, X } from 'lucide-react'
 import type { Dispatch, SetStateAction } from 'react'
-import { nodeMeta, roles } from '../lib/workflow'
+import { nodeMeta } from '../lib/workflow'
 import type { CanvasNode, NodeData, RunEvent } from '../types/workflow'
 import type { ApprovalRequest, RunStatus, RunSummary } from '../lib/api'
 import { RunPanel } from './RunPanel'
+import { NodeInputMappingEditor, type MappingSource } from './NodeInputMappingEditor'
+import type { Edge } from '@xyflow/react'
 
 type NodeInspectorProps = {
   selected: CanvasNode | null
+  nodes: CanvasNode[]
+  edges: Edge[]
   activeTab: 'config' | 'runs'
   running: boolean
   runId: string | null
@@ -33,6 +37,8 @@ type NodeInspectorProps = {
 
 export function NodeInspector({
   selected,
+  nodes,
+  edges,
   activeTab,
   running,
   runId,
@@ -61,6 +67,26 @@ export function NodeInspector({
     onDeleteSelected()
   }
 
+  const mappingSources: MappingSource[] = selected ? (() => {
+    const incoming = new Map<string, string[]>()
+    for (const edge of edges) incoming.set(edge.target, [...(incoming.get(edge.target) ?? []), edge.source])
+    const ancestors = new Set<string>()
+    const pending = [...(incoming.get(selected.id) ?? [])]
+    while (pending.length > 0) {
+      const id = pending.pop()!
+      if (ancestors.has(id) || id === selected.id) continue
+      ancestors.add(id)
+      pending.push(...(incoming.get(id) ?? []))
+    }
+    return [
+      { value: '$run.requirement', label: '本次运行的需求' },
+      ...nodes.filter((node) => ancestors.has(node.id)).map((node) => ({
+        value: `$nodes.${node.id}.output.data`,
+        label: `${node.data.title} · 输出数据`,
+      })),
+    ]
+  })() : []
+
   return <aside className="inspector">
     <div className="inspector-tabs">
       <button className={activeTab === 'config' ? 'selected' : ''} onClick={() => setActiveTab('config')}><Settings2 size={14} />配置</button>
@@ -77,13 +103,33 @@ export function NodeInspector({
         <div className="inspector-description">{nodeMeta[selected.data.kind].description}</div>
         <div className="field-group"><label>节点名称</label><input className="field-input" value={selected.data.title} onChange={(event) => updateSelected({ title: event.target.value })} /></div>
         {selected.data.kind === 'agent' && <>
-          <div className="field-group"><label>角色</label><div className="select-wrap"><select className="field-input" value={String(selected.data.role ?? 'developer')} onChange={(event) => updateSelected({ role: event.target.value, title: `${roles.find((role) => role.value === event.target.value)?.label ?? 'AI'} Agent` })}>{roles.map((role) => <option key={role.value} value={role.value}>{role.label} Agent</option>)}</select><ChevronDown size={14} /></div></div>
-          <div className="field-group"><div className="field-label-row"><label>模型</label><button className="text-action" onClick={() => onNotify('模型服务由后端环境变量 AGENTCANVAS_AGENT_MODE、OPENAI_MODEL 配置')}>服务端配置</button></div><div className="model-select"><span className="model-orb"><Sparkles size={13} /></span><span><b>{selected.data.model_id === 'mock' ? '默认模型' : String(selected.data.model_id)}</b><small>由后端模型服务执行</small></span><ChevronDown size={14} /></div></div>
-          <div className="field-group"><label>系统提示词</label><textarea className="field-input prompt-input" value={String(selected.data.prompt ?? '')} onChange={(event) => updateSelected({ prompt: event.target.value })} rows={5} /><small className="field-hint"><Sparkles size={12} />提示词会与上游节点输出一起传入</small></div>
-          <div className="field-group"><label>输入来源</label><div className="input-source"><ArrowLeft size={13} /><span>上游节点输出</span><span className="source-count">2 个</span></div></div>
+          <div className="field-group"><label htmlFor="agent-provider">Provider</label><div className="select-wrap"><select id="agent-provider" className="field-input" value={String(selected.data.provider ?? 'default')} onChange={(event) => updateSelected({ provider: event.target.value })}><option value="default">使用服务端默认</option><option value="mock">模拟 Provider</option><option value="openai_compatible">OpenAI 兼容接口</option></select><ChevronDown size={14} /></div></div>
+          <div className="field-group"><label htmlFor="agent-model">模型名称</label><input id="agent-model" className="field-input" value={String(selected.data.model_id ?? '')} placeholder="留空时使用服务端默认模型" onChange={(event) => updateSelected({ model_id: event.target.value })} /></div>
+          <div className="field-group"><label htmlFor="agent-temperature">Temperature</label><input id="agent-temperature" className="field-input" type="number" min="0" max="2" step="0.1" value={Number(selected.data.temperature ?? 0.2)} onChange={(event) => updateSelected({ temperature: Math.max(0, Math.min(2, Number(event.target.value))) })} /></div>
+          <div className="field-group"><label htmlFor="agent-prompt">系统提示词</label><textarea id="agent-prompt" className="field-input prompt-input" value={String(selected.data.prompt ?? '')} onChange={(event) => updateSelected({ prompt: event.target.value })} rows={5} /><small className="field-hint"><Sparkles size={12} />Agent 输出必须是 JSON 对象，供后续节点继续处理。</small></div>
+          <NodeInputMappingEditor
+            mapping={selected.data.input_mapping && typeof selected.data.input_mapping === 'object' ? selected.data.input_mapping as Record<string, string> : {}}
+            sources={mappingSources}
+            onChange={(input_mapping) => updateSelected({ input_mapping })}
+          />
         </>}
+        {selected.data.kind !== 'agent' && selected.data.kind !== 'start' && selected.data.kind !== 'end' && <NodeInputMappingEditor
+          mapping={selected.data.input_mapping && typeof selected.data.input_mapping === 'object' ? selected.data.input_mapping as Record<string, string> : {}}
+          sources={mappingSources}
+          onChange={(input_mapping) => updateSelected({ input_mapping })}
+        />}
+        {selected.data.kind === 'condition' && <div className="field-group">
+          <label>判断规则</label>
+          <input className="field-input" aria-label="条件输入字段" value={String(selected.data.condition_field ?? 'value')} placeholder="条件输入名" onChange={(event) => updateSelected({ condition_field: event.target.value })} />
+          <div className="select-wrap"><select className="field-input" aria-label="条件运算符" value={String(selected.data.condition_operator ?? 'equals')} onChange={(event) => updateSelected({ condition_operator: event.target.value })}><option value="equals">等于</option><option value="not_equals">不等于</option><option value="truthy">为真</option><option value="contains">包含</option></select><ChevronDown size={14} /></div>
+          <input className="field-input" aria-label="条件期望值" value={JSON.stringify(selected.data.condition_value ?? true)} onChange={(event) => {
+            let value: unknown = event.target.value
+            try { value = JSON.parse(event.target.value) } catch { /* Keep non-JSON input as a string. */ }
+            updateSelected({ condition_value: value })
+          }} />
+        </div>}
         {selected.data.kind === 'retry' && <div className="field-group"><label>最大重试次数</label><div className="stepper"><button onClick={() => updateSelected({ max_retries: Math.max(0, Number(selected.data.max_retries ?? 2) - 1) })}>−</button><span>{selected.data.max_retries ?? 2}</span><button onClick={() => updateSelected({ max_retries: Math.min(5, Number(selected.data.max_retries ?? 2) + 1) })}>+</button></div><small className="field-hint">达到上限后转入人工处理</small></div>}
-        {selected.data.kind === 'browser_test' && <div className="field-group"><label>测试用例</label><div className="test-suite"><div><FlaskConical size={14} /><span>交互回归用例</span><b>5</b></div><div><CheckCircle2 size={14} /><span>无障碍检查</span><b>3</b></div><button onClick={() => onNotify('测试用例编辑器将在后续阶段接入')}><Plus size={13} />管理测试用例</button></div></div>}
+        {selected.data.kind === 'browser_test' && <div className="field-group"><label>测试输入</label><small className="field-hint">通过输入映射提供 proposal 对象，执行结果会进入该节点的标准输出。</small></div>}
         {selected.data.kind === 'approval' && <div className="field-group"><label>审批策略</label><div className="select-wrap"><select className="field-input" defaultValue="required"><option value="required">必须人工确认</option><option value="optional">可跳过审批</option></select><ChevronDown size={14} /></div></div>}
         <div className="inspector-divider" />
         <div className="node-meta"><span>节点 ID</span><code>{selected.id.slice(0, 18)}</code></div>

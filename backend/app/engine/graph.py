@@ -79,6 +79,64 @@ def validate_graph(workflow: Workflow) -> None:
         if len(ports) != len(set(ports)):
             errors.append(f"节点 {source_id} 的同一出口连接了多条连线")
 
+    # 输入映射只能读取运行输入或当前节点的上游结果，避免隐式前向依赖。
+    for node in workflow.nodes:
+        secret_fields = {"api_key", "secret", "access_token", "authorization"}
+        exposed = [key for key in node.config if key.lower() in secret_fields]
+        if exposed:
+            errors.append(f"节点 {node.id} 不能把凭证写入工作流配置，请使用服务端环境变量")
+        if node.kind == "agent":
+            provider = node.config.get("provider", "default")
+            if not isinstance(provider, str) or provider not in {"default", "mock", "openai", "openai_compatible"}:
+                errors.append(f"Agent 节点 {node.id} 的 Provider 不受支持")
+            model_id = node.config.get("model_id")
+            if model_id is not None and (not isinstance(model_id, str) or len(model_id) > 200):
+                errors.append(f"Agent 节点 {node.id} 的 model_id 必须是 200 字符以内的模型名称")
+            prompt = node.config.get("prompt")
+            if prompt is not None and (not isinstance(prompt, str) or len(prompt) > 12000):
+                errors.append(f"Agent 节点 {node.id} 的 prompt 必须是 12000 字符以内的文本")
+            temperature = node.config.get("temperature", 0.2)
+            if (
+                isinstance(temperature, bool)
+                or not isinstance(temperature, (int, float))
+                or not 0 <= temperature <= 2
+            ):
+                errors.append(f"Agent 节点 {node.id} 的 temperature 必须在 0 到 2 之间")
+        mapping = node.config.get("input_mapping", {})
+        if not isinstance(mapping, dict):
+            errors.append(f"节点 {node.id} 的 input_mapping 必须是对象")
+            continue
+        if node.kind == "condition":
+            operator = node.config.get("condition_operator", "equals")
+            if not isinstance(operator, str) or operator not in {"equals", "not_equals", "truthy", "contains"}:
+                errors.append(f"判断节点 {node.id} 的 condition_operator 不受支持")
+            field = node.config.get("condition_field", "value")
+            if not isinstance(field, str) or not field.strip():
+                errors.append(f"判断节点 {node.id} 的 condition_field 不能为空")
+        if node.kind == "browser_test" and "proposal" not in mapping:
+            errors.append(f"浏览器测试节点 {node.id} 需要映射 proposal 输入")
+        ancestors = _walk([node.id], incoming, reverse=True) - {node.id}
+        for input_name, source in mapping.items():
+            if not isinstance(input_name, str) or not input_name.strip():
+                errors.append(f"节点 {node.id} 的输入映射名称不能为空")
+                continue
+            if not isinstance(source, str):
+                errors.append(f"节点 {node.id} 的输入映射 {input_name} 必须是路径字符串")
+                continue
+            parts = source.removeprefix("$").split(".")
+            if len(parts) == 2 and parts[0] == "run" and parts[1] in {"id", "requirement"}:
+                continue
+            if len(parts) >= 4 and parts[0] == "nodes" and parts[2] in {"input", "output"}:
+                source_node = parts[1]
+                if source_node not in nodes:
+                    errors.append(f"节点 {node.id} 的映射引用了不存在的节点 {source_node}")
+                elif source_node not in ancestors:
+                    errors.append(f"节点 {node.id} 只能映射自身上游节点的结果：{source_node}")
+                continue
+            errors.append(
+                f"节点 {node.id} 的映射路径 {source} 无效；请使用 $run.requirement 或 $nodes.<节点ID>.output.data"
+            )
+
     # retry 入边只能来自 condition 的失败出口，出边必须回到可执行的 Agent。
     for node in workflow.nodes:
         if node.kind != "retry":

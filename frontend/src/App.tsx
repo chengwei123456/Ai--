@@ -13,10 +13,10 @@ import { cancelRun, checkApiHealth, createRun, decideRun, getRun, listRuns, save
 import { DRAFT_KEY, initialWorkflow, loadWorkflow, makeEdge, makeNode, nodeMeta, parseWorkflow, serializeWorkflow, validateWorkflowData } from './lib/workflow'
 import type { CanvasNode, NodeData, NodeKind, RunEvent } from './types/workflow'
 
-const WORKFLOW_ID_KEY = 'agent-canvas:workflow-id:v1'
-const WORKFLOW_NAME_KEY = 'agent-canvas:workflow-name:v1'
-const WORKFLOW_VERSION_KEY = 'agent-canvas:workflow-version:v1'
-const DEFAULT_REQUIREMENT = '提示在最后一次点击后 3 秒消失，淡出时再次点击也要重新计时'
+const WORKFLOW_ID_KEY = 'agent-canvas:workflow-id:v2'
+const WORKFLOW_NAME_KEY = 'agent-canvas:workflow-name:v2'
+const WORKFLOW_VERSION_KEY = 'agent-canvas:workflow-version:v2'
+const DEFAULT_REQUIREMENT = '设计一个便于团队协作的知识库搜索方案，并列出核心实现步骤'
 const ACTIVE_RUN_STATUSES = new Set<RunStatus>(['queued', 'running', 'waiting_approval'])
 
 function isActiveRun(status: RunStatus) {
@@ -25,7 +25,7 @@ function isActiveRun(status: RunStatus) {
 
 function eventTone(type: string): RunEvent['tone'] {
   if (type === 'run.completed') return 'success'
-  if (type === 'approval.required' || type === 'run.manual' || type === 'run.failed' || type === 'run.rejected') return 'warning'
+  if (type === 'approval.required' || type === 'node.failed' || type === 'run.manual' || type === 'run.failed' || type === 'run.rejected') return 'warning'
   return 'neutral'
 }
 
@@ -34,11 +34,11 @@ export default function App() {
   const [nodes, setNodes, onNodesChange] = useNodesState<CanvasNode>(initial.nodes)
   const [edges, setEdges, onEdgesChange] = useEdgesState<Edge>(initial.edges)
   const [flow, setFlow] = useState<ReactFlowInstance<CanvasNode, Edge> | null>(null)
-  const [selectedId, setSelectedId] = useState(initial.nodes.find((node) => node.data.role === 'developer')?.id ?? initial.nodes[0]?.id ?? '')
+  const [selectedId, setSelectedId] = useState(initial.nodes.find((node) => node.data.kind === 'agent')?.id ?? initial.nodes[0]?.id ?? '')
   const [activeTab, setActiveTab] = useState<'config' | 'runs'>('config')
   const [toast, setToast] = useState('')
   const [savedAt, setSavedAt] = useState(initial.restored ? '已恢复本地草稿' : '本地草稿已同步')
-  const [workflowName, setWorkflowName] = useState(localStorage.getItem(WORKFLOW_NAME_KEY) ?? '多 AI 研发工作流')
+  const [workflowName, setWorkflowName] = useState(localStorage.getItem(WORKFLOW_NAME_KEY) ?? '多 AI 协作工作流')
   const [workflowVersion, setWorkflowVersion] = useState(Number(localStorage.getItem(WORKFLOW_VERSION_KEY)) || undefined)
   const [currentWorkflowId, setCurrentWorkflowId] = useState(localStorage.getItem(WORKFLOW_ID_KEY) ?? undefined)
   const [apiStatus, setApiStatus] = useState<'idle' | 'ok' | 'offline'>('idle')
@@ -98,18 +98,24 @@ export default function App() {
     } else if (type === 'node.completed') {
       const resultStatus = payload.status === 'rejected' ? 'failed' : 'success'
       const output = typeof payload.output === 'object' && payload.output !== null ? payload.output as Record<string, unknown> : {}
+      const data = typeof output.data === 'object' && output.data !== null ? output.data as Record<string, unknown> : {}
       title = `${nodeTitle}${resultStatus === 'failed' ? '已驳回' : '完成'}`
-      detail = nodeTitle === '浏览器测试'
-        ? output.passed === true ? '浏览器验收通过。' : `浏览器验收发现 ${Array.isArray(output.failures) ? output.failures.length : '未通过'} 项问题。`
-        : nodeTitle === 'AI Agent' || currentNode?.data.kind === 'agent'
-          ? typeof output.summary === 'string' ? output.summary : 'Agent 已返回结构化结果。'
-          : '节点执行结果已写入运行记录。'
+      detail = typeof data.message === 'string'
+        ? data.message
+        : currentNode?.data.kind === 'condition'
+          ? `判断结果：${data.passed === true ? '通过' : '未通过'}。`
+          : `节点输出已保存，执行器：${String((output.meta as Record<string, unknown> | undefined)?.executor ?? 'agent')}。`
       if (nodeId) setNodes((current) => current.map((node) => node.id === nodeId ? { ...node, data: { ...node.data, status: resultStatus } } : node))
       if (resultStatus === 'failed') {
         setRunStatus('rejected')
         setApproval(null)
         window.setTimeout(() => { void refreshRuns() }, 0)
       }
+    } else if (type === 'node.failed') {
+      const error = typeof payload.error === 'object' && payload.error !== null ? payload.error as Record<string, unknown> : {}
+      title = `${nodeTitle}失败`
+      detail = typeof error.message === 'string' ? error.message : '节点执行失败。'
+      if (nodeId) setNodes((current) => current.map((node) => node.id === nodeId ? { ...node, data: { ...node.data, status: 'failed' } } : node))
     } else if (type === 'edge.traversed') {
       const source = typeof payload.source === 'string' ? payload.source : ''
       const target = typeof payload.target === 'string' ? payload.target : ''
@@ -123,7 +129,7 @@ export default function App() {
       setApproval({ node_id: typeof payload.node_id === 'string' ? payload.node_id : '', spec })
       setRunStatus('waiting_approval')
       title = '等待人工审批'
-      detail = spec?.summary ?? '请检查验收标准并决定是否继续。'
+      detail = spec?.summary ?? '检查该节点收到的输入并决定是否继续。'
     } else if (type === 'approval.decided') {
       const approved = payload.decision === 'approve'
       setRunStatus(approved ? 'running' : 'rejected')
@@ -155,7 +161,17 @@ export default function App() {
     setEvents((current) => {
       if (current.some((item) => item.id === event.id)) return current
       const time = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', second: '2-digit' }).format(event.receivedAt)
-      return [{ id: event.id, type, title, detail, time, tone: eventTone(type) }, ...current].slice(0, 100)
+      return [{
+        id: event.id,
+        type,
+        title,
+        detail,
+        time,
+        tone: eventTone(type),
+        input: payload.input,
+        output: payload.output,
+        error: payload.error,
+      }, ...current].slice(0, 100)
     })
   }, [refreshRuns, setNodes])
 
@@ -186,7 +202,7 @@ export default function App() {
       detail.node_runs.forEach((nodeRun) => latestNodeStatus.set(nodeRun.node_id, nodeRun.status))
       setNodes((current) => current.map((node) => {
         const status = latestNodeStatus.get(node.id)
-        const normalized = status === 'running' ? 'running' : status === 'success' ? 'success' : status === 'failed' || status === 'rejected' ? 'failed' : 'idle'
+        const normalized = status === 'running' ? 'running' : status === 'success' || status === 'completed' ? 'success' : status === 'failed' || status === 'rejected' ? 'failed' : 'idle'
         return { ...node, data: { ...node.data, status: normalized } }
       }))
       if (isActiveRun(detail.status)) setActiveTab('runs')
@@ -400,7 +416,7 @@ export default function App() {
     const next = initialWorkflow()
     setNodes(next.nodes)
     setEdges(next.edges)
-    setSelectedId(next.nodes.find((node) => node.data.role === 'developer')?.id ?? '')
+    setSelectedId(next.nodes.find((node) => node.data.kind === 'agent')?.id ?? '')
     setActiveEdgeId(null)
     notify('已恢复示例工作流')
   }, [notify, setEdges, setNodes])
@@ -456,6 +472,8 @@ export default function App() {
       />
       <NodeInspector
         selected={selected}
+        nodes={nodes}
+        edges={edges}
         activeTab={activeTab}
         running={running}
         runId={runId}

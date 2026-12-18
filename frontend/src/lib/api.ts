@@ -24,7 +24,19 @@ export type SavedWorkflow = WorkflowSummary & { graph: WorkflowDraft }
 
 export type ApprovalRequest = {
   node_id: string
-  spec: { summary?: string; acceptance_criteria?: string[] } | null
+  spec: { summary?: string; acceptance_criteria?: string[]; [key: string]: unknown } | null
+}
+
+export type NodeRun = {
+  node_id: string
+  node_kind: string
+  attempt: number
+  status: string
+  input: Record<string, unknown>
+  output: Record<string, unknown> | null
+  error: { code?: string; message?: string; retryable?: boolean } | string | null
+  started_at: string
+  completed_at: string | null
 }
 
 export type RunStreamEvent = {
@@ -111,7 +123,8 @@ export function listRuns() {
 export function getRun(id: string) {
   return request<RunSummary & {
     snapshot: WorkflowDraft
-    node_runs: { node_id: string; status: string }[]
+    requirement: string
+    node_runs: NodeRun[]
   }>(`/runs/${encodeURIComponent(id)}`)
 }
 
@@ -128,7 +141,7 @@ export function cancelRun(id: string) {
 
 const RUN_EVENT_TYPES = [
   'run.started', 'run.completed', 'run.manual', 'run.rejected', 'run.cancelled', 'run.failed', 'run.interrupted', 'run.timeout',
-  'node.started', 'node.completed', 'edge.traversed', 'approval.required', 'approval.decided',
+  'node.started', 'node.completed', 'node.failed', 'edge.traversed', 'approval.required', 'approval.decided',
 ]
 
 export function subscribeToRun(id: string, handlers: RunStreamHandlers, after = 0) {

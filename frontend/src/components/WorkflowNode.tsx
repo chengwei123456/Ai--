@@ -19,7 +19,7 @@ function WorkflowNode({ data, selected }: NodeProps<CanvasNode>) {
     </div>
     <div className="node-name">{data.title}</div>
     <div className="node-subtitle">{data.subtitle}</div>
-    {data.kind === 'agent' && <div className="node-model"><i />{data.model_id === 'mock' ? '模拟模型' : String(data.model_id ?? '模型')}</div>}
+    {data.kind === 'agent' && <div className="node-model"><i />{data.provider === 'mock' ? '模拟模型' : String(data.model_id || '服务端默认模型')}</div>}
     {data.kind === 'retry' && <div className="retry-limit"><RotateCcw size={12} />最多重试 {data.max_retries ?? 2} 次</div>}
     {branching && <div className="condition-outputs"><span>通过</span><span>失败</span></div>}
     {data.kind !== 'end' && !branching && <Handle type="source" position={Position.Right} id="next" />}

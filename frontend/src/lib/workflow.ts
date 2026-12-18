@@ -13,7 +13,7 @@ import {
 } from 'lucide-react'
 import type { CanvasNode, NodeData, NodeKind, WorkflowDraft, WorkflowGraph } from '../types/workflow'
 
-export const DRAFT_KEY = 'agent-canvas:draft:v1'
+export const DRAFT_KEY = 'agent-canvas:draft:v2'
 export const API_BASE = '/api'
 
 export type NodeMeta = {
@@ -27,21 +27,15 @@ export type NodeMeta = {
 
 export const nodeMeta: Record<NodeKind, NodeMeta> = {
   start: { label: '开始', category: '流程', description: '定义本次研发任务的输入。', icon: Play, tone: 'mint', subtitle: '任务入口' },
-  agent: { label: 'AI Agent', category: 'AI 角色', description: '由独立角色分析、实现或评审任务。', icon: Bot, tone: 'blue', subtitle: '模拟角色' },
+  agent: { label: 'AI Agent', category: 'AI 节点', description: '配置模型、提示词，并将上游节点输出映射为本节点输入。', icon: Bot, tone: 'blue', subtitle: '模型节点' },
   approval: { label: '人工审批', category: '流程', description: '暂停流程，等待人工确认后继续。', icon: ShieldCheck, tone: 'amber', subtitle: '等待确认' },
-  browser_test: { label: '浏览器测试', category: '质量', description: '在隔离实验页执行浏览器用例并记录证据。', icon: FlaskConical, tone: 'coral', subtitle: 'Playwright' },
+  browser_test: { label: '浏览器测试', category: '工具节点', description: '使用映射输入驱动内置 Playwright 回归测试。', icon: FlaskConical, tone: 'coral', subtitle: 'Playwright' },
   condition: { label: '结果判断', category: '流程', description: '根据测试结果从通过或失败出口继续。', icon: GitBranch, tone: 'violet', subtitle: '通过 / 失败' },
   retry: { label: '有限重试', category: '流程', description: '控制失败后的返工轮数，避免无限循环。', icon: RotateCcw, tone: 'slate', subtitle: '最多 2 轮' },
   end: { label: '交付', category: '流程', description: '流程完成后的交付出口。', icon: CheckCircle2, tone: 'green', subtitle: '完成' },
 }
 
 export const paletteKinds: NodeKind[] = ['agent', 'approval', 'browser_test', 'condition', 'retry', 'start', 'end']
-
-export const roles = [
-  { value: 'product', label: '产品' },
-  { value: 'developer', label: '开发' },
-  { value: 'tester', label: '测试' },
-]
 
 export function makeNode(id: string, kind: NodeKind, x: number, y: number, extra: Partial<NodeData> = {}): CanvasNode {
   const item = nodeMeta[kind]
@@ -54,7 +48,7 @@ export function makeNode(id: string, kind: NodeKind, x: number, y: number, extra
       title: item.label,
       subtitle: item.subtitle,
       status: 'idle',
-      ...(kind === 'agent' ? { role: 'developer', model_id: 'mock', prompt: '根据验收标准生成安全、可验证的组件配置。' } : {}),
+      ...(kind === 'agent' ? { provider: 'default', model_id: '', temperature: 0.2, prompt: '根据输入完成任务，并以 JSON 格式返回结果。', input_mapping: {} } : {}),
       ...(kind === 'retry' ? { max_retries: 2 } : {}),
       ...extra,
     },
@@ -80,24 +74,33 @@ export function makeEdge(id: string, source: string, target: string, port = 'nex
 
 export function initialWorkflow(): WorkflowGraph {
   const nodes = [
-    makeNode('start', 'start', 70, 170),
-    makeNode('product', 'agent', 310, 170, { title: '产品 Agent', subtitle: '整理需求与验收标准', role: 'product' }),
-    makeNode('approval', 'approval', 550, 170),
-    makeNode('developer', 'agent', 790, 170, { title: '开发 Agent', subtitle: '输出有限组件配置', role: 'developer' }),
-    makeNode('browser-test', 'browser_test', 790, 410),
-    makeNode('condition', 'condition', 1050, 650),
-    makeNode('retry', 'retry', 1050, 890),
-    makeNode('end', 'end', 1290, 650),
+    makeNode('start', 'start', 70, 300),
+    makeNode('planner', 'agent', 330, 300, {
+      title: '规划 Agent', subtitle: '拆解目标并形成方案',
+      input_mapping: { task: '$run.requirement' },
+      prompt: '分析任务目标，拆解关键步骤与风险，以 JSON 对象返回清晰的执行方案。',
+    }),
+    makeNode('builder', 'agent', 610, 300, {
+      title: '执行 Agent', subtitle: '基于方案产出结果',
+      input_mapping: { task: '$run.requirement', plan: '$nodes.planner.output.data' },
+      prompt: '根据任务和规划执行工作，并以 JSON 对象返回可供后续 Agent 使用的结果。',
+    }),
+    makeNode('reviewer', 'agent', 890, 300, {
+      title: '评审 Agent', subtitle: '检查结果并给出结论',
+      input_mapping: {
+        task: '$run.requirement',
+        plan: '$nodes.planner.output.data',
+        result: '$nodes.builder.output.data',
+      },
+      prompt: '评审输入结果的完整性和风险，以 JSON 对象返回结论与改进建议。',
+    }),
+    makeNode('end', 'end', 1170, 300),
   ]
   const edges = [
-    makeEdge('e-start-product', 'start', 'product'),
-    makeEdge('e-product-approval', 'product', 'approval'),
-    makeEdge('e-approval-dev', 'approval', 'developer'),
-    makeEdge('e-dev-test', 'developer', 'browser-test'),
-    makeEdge('e-test-condition', 'browser-test', 'condition'),
-    makeEdge('e-pass-end', 'condition', 'end', 'true'),
-    makeEdge('e-fail-retry', 'condition', 'retry', 'false'),
-    makeEdge('e-retry-dev', 'retry', 'developer'),
+    makeEdge('e-start-planner', 'start', 'planner'),
+    makeEdge('e-planner-builder', 'planner', 'builder'),
+    makeEdge('e-builder-reviewer', 'builder', 'reviewer'),
+    makeEdge('e-reviewer-end', 'reviewer', 'end'),
   ]
   return { nodes, edges }
 }
@@ -183,6 +186,25 @@ export function validateWorkflowData(value: unknown): string[] {
     if (node.data.kind === 'condition') {
       const ports = new Set(graph.edges.filter((edge) => edge.source === node.id).map((edge) => edge.sourceHandle))
       if (!ports.has('true') || !ports.has('false')) errors.push(`判断节点「${node.data.title}」需要通过和失败两个出口`)
+    }
+    const mapping = node.data.input_mapping
+    if (mapping !== undefined) {
+      if (!isRecord(mapping)) errors.push(`节点「${node.data.title}」的输入映射必须是对象`)
+      else {
+        const ancestors = traverseMany(new Set(incoming.get(node.id) ?? []), incoming)
+        for (const [inputName, source] of Object.entries(mapping)) {
+          if (!inputName.trim() || typeof source !== 'string') {
+            errors.push(`节点「${node.data.title}」的输入映射格式无效`)
+            continue
+          }
+          const parts = (source.startsWith('$') ? source.slice(1) : source).split('.')
+          const runSource = parts.length === 2 && parts[0] === 'run' && ['id', 'requirement'].includes(parts[1])
+          const nodeSource = parts.length >= 4 && parts[0] === 'nodes' && ['input', 'output'].includes(parts[2])
+          if (runSource) continue
+          if (!nodeSource || !nodesById.has(parts[1])) errors.push(`节点「${node.data.title}」的来源路径无效：${source}`)
+          else if (!ancestors.has(parts[1])) errors.push(`节点「${node.data.title}」只能读取上游节点的输出`)
+        }
+      }
     }
     if (node.data.kind !== 'end' && !outgoing.has(node.id)) errors.push(`节点「${node.data.title}」没有后续出口`)
   }

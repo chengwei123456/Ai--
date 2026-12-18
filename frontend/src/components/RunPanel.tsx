@@ -51,7 +51,7 @@ export function RunPanel({
         <span className="run-number">{runId ? `RUN ${runId.slice(0, 8).toUpperCase()}` : '尚无运行记录'}</span>
         <span className={`run-state ${running ? 'is-running' : status === 'completed' ? 'is-ready' : ''}`}><i />{stateLabel}</span>
       </div>
-      <h3>多 AI 研发工作流</h3>
+      <h3>多 AI 协作工作流</h3>
       <p>后端执行工作流；Agent 使用服务端配置的模型模式，默认是模拟模型。</p>
       <div className="run-stats"><span><Clock3 size={13} />{runId ? `${elapsedSeconds} 秒` : '--'}</span><span><CheckCircle2 size={13} />{completedSteps} 步</span></div>
     </div>
@@ -67,11 +67,12 @@ export function RunPanel({
     {approval && <section className="approval-box">
       <div className="approval-title"><ShieldCheck size={15} /><b>等待人工审批</b></div>
       {approval.spec?.summary && <p>{approval.spec.summary}</p>}
-      <label htmlFor="approval-criteria">验收标准（每行一项）</label>
+      {approval.spec && !approval.spec.summary && <pre className="approval-input">{JSON.stringify(approval.spec, null, 2)}</pre>}
+      <label htmlFor="approval-criteria">补充信息（每行一项，可留空）</label>
       <textarea id="approval-criteria" rows={5} value={criteriaText} onChange={(event) => setCriteriaEdit({ nodeId: approval.node_id, value: event.target.value })} />
       <div className="approval-actions">
         <button className="button button-quiet-light" onClick={() => onDecision('reject', criteria)} disabled={decisionBusy}>驳回</button>
-        <button className="button button-run" onClick={() => onDecision('approve', criteria)} disabled={decisionBusy || criteria.length === 0}><Check size={13} />{decisionBusy ? '提交中' : '通过并继续'}</button>
+        <button className="button button-run" onClick={() => onDecision('approve', criteria)} disabled={decisionBusy || Boolean(approval.spec?.acceptance_criteria && criteria.length === 0)}><Check size={13} />{decisionBusy ? '提交中' : '通过并继续'}</button>
       </div>
     </section>}
 
@@ -80,7 +81,14 @@ export function RunPanel({
       ? <div className="empty-run"><SquareTerminal size={21} /><span>{runId ? '等待后端事件…' : '暂无运行记录'}</span>{!running && !runId && <button className="button button-run" onClick={onRun} disabled={!requirement.trim()}><Play size={13} fill="currentColor" />开始运行</button>}</div>
       : <div className="event-list">{events.map((event) => <div className={`run-event ${event.tone}`} key={event.id}>
         <span className="event-marker">{event.tone === 'success' ? <Check size={12} /> : event.tone === 'warning' ? <AlertCircle size={12} /> : <span />}</span>
-        <div className="event-copy"><div><b>{event.title}</b><time>{event.time}</time></div><p>{event.detail}</p></div>
+        <div className="event-copy"><div><b>{event.title}</b><time>{event.time}</time></div><p>{event.detail}</p>
+          {(event.input !== undefined || event.output !== undefined || event.error !== undefined) && <details className="event-inspect">
+            <summary>查看节点数据</summary>
+            {event.input !== undefined && <section><b>输入</b><pre>{JSON.stringify(event.input, null, 2)}</pre></section>}
+            {event.output !== undefined && <section><b>输出</b><pre>{JSON.stringify(event.output, null, 2)}</pre></section>}
+            {event.error !== undefined && <section><b>错误</b><pre>{JSON.stringify(event.error, null, 2)}</pre></section>}
+          </details>}
+        </div>
       </div>)}</div>}
   </div>
 }

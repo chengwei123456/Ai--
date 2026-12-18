@@ -7,9 +7,11 @@ export type NodeData = {
   kind: NodeKind
   title: string
   subtitle: string
-  role?: string
+  provider?: string
   model_id?: string
   prompt?: string
+  temperature?: number
+  input_mapping?: Record<string, string>
   max_retries?: number
   status?: NodeStatus
   [key: string]: unknown
@@ -36,4 +38,7 @@ export type RunEvent = {
   detail: string
   time: string
   tone: 'neutral' | 'success' | 'warning'
+  input?: unknown
+  output?: unknown
+  error?: unknown
 }

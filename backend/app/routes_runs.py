@@ -111,6 +111,10 @@ def _run_summary(run: RunRecord) -> dict:
 
 
 def _node_run_payload(node: NodeRunRecord) -> dict:
+    try:
+        error = from_json(node.error) if node.error else None
+    except (TypeError, ValueError):
+        error = {"code": "NodeError", "message": node.error, "retryable": False}
     return {
         "node_id": node.node_id,
         "node_kind": node.node_kind,
@@ -118,7 +122,7 @@ def _node_run_payload(node: NodeRunRecord) -> dict:
         "status": node.status,
         "input": from_json(node.input_json, {}),
         "output": from_json(node.output_json),
-        "error": node.error,
+        "error": error,
         "started_at": node.started_at,
         "completed_at": node.completed_at,
     }
