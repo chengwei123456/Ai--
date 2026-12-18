@@ -1,10 +1,15 @@
 """按节点配置 Provider、模型和提示词的通用 JSON Agent 适配器。"""
 
 import json
-import os
 from typing import Any
 
 import httpx
+
+from app.provider_service import (
+    ProviderServiceError,
+    load_provider_credentials,
+    validate_provider_destination,
+)
 
 
 class AgentExecutionError(RuntimeError):
@@ -14,21 +19,16 @@ class AgentExecutionError(RuntimeError):
 class AgentProvider:
     """根据节点配置选择模拟模型或 OpenAI 兼容接口。"""
 
-    def __init__(self) -> None:
-        self.default_provider = os.getenv("AGENTCANVAS_AGENT_MODE", "mock").strip().lower()
-
     async def run(
         self,
         *,
         inputs: dict[str, Any],
         config: dict[str, Any],
     ) -> tuple[dict[str, Any], dict[str, Any]]:
-        provider = str(config.get("provider") or "default").strip().lower()
-        if provider == "default":
-            provider = self.default_provider
+        provider = str(config.get("provider") or "mock").strip().lower()
         if provider == "mock":
             return self._mock(inputs, config), {"provider": "mock", "model": "mock"}
-        if provider in {"openai", "openai_compatible"}:
+        if provider == "openai_compatible":
             return await self._openai(inputs, config)
         raise AgentExecutionError(f"不支持的模型 Provider：{provider}")
 
@@ -47,13 +47,23 @@ class AgentProvider:
         inputs: dict[str, Any],
         config: dict[str, Any],
     ) -> tuple[dict[str, Any], dict[str, Any]]:
-        base_url = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1").rstrip("/")
-        api_key = os.getenv("OPENAI_API_KEY", "")
-        model = str(config.get("model_id") or os.getenv("OPENAI_MODEL", "")).strip()
-        if not api_key or not model:
-            raise AgentExecutionError(
-                "OpenAI 兼容模式需要设置服务端 OPENAI_API_KEY 与 OPENAI_MODEL，或在节点填写模型名称"
-            )
+        provider_id = str(config.get("model_provider_id") or "").strip()
+        model = str(config.get("model_id") or "").strip()
+        if not provider_id or not model:
+            raise AgentExecutionError("请选择已保存的模型服务和模型")
+        try:
+            provider = await load_provider_credentials(provider_id)
+        except ProviderServiceError as exc:
+            raise AgentExecutionError(str(exc)) from exc
+        base_url = str(provider["base_url"]).rstrip("/")
+        api_key = str(provider["api_key"])
+        try:
+            await validate_provider_destination(base_url)
+        except ProviderServiceError as exc:
+            raise AgentExecutionError(str(exc)) from exc
+        configured_models = provider["models"]
+        if isinstance(configured_models, list) and model not in configured_models:
+            raise AgentExecutionError("所选模型不在该模型服务的列表中，请刷新模型后重新选择")
 
         prompt = str(config.get("prompt") or "Complete the task from the provided input and return a JSON object.")
         temperature = config.get("temperature", 0.2)
@@ -70,7 +80,9 @@ class AgentProvider:
             ],
         }
         try:
-            async with httpx.AsyncClient(timeout=httpx.Timeout(90, connect=10)) as client:
+            async with httpx.AsyncClient(
+                timeout=httpx.Timeout(90, connect=10), follow_redirects=False
+            ) as client:
                 response = await client.post(
                     f"{base_url}/chat/completions",
                     headers={"Authorization": f"Bearer {api_key}"},
@@ -82,7 +94,11 @@ class AgentProvider:
             parsed = json.loads(content)
             if not isinstance(parsed, dict):
                 raise AgentExecutionError("模型必须返回 JSON 对象")
-            metadata = {"provider": "openai_compatible", "model": model}
+            metadata = {
+                "provider": str(provider["name"]),
+                "provider_id": provider_id,
+                "model": model,
+            }
             usage = body.get("usage")
             if isinstance(usage, dict):
                 metadata["usage"] = usage

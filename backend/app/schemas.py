@@ -1,6 +1,113 @@
 from typing import Literal
+from urllib.parse import urlsplit, urlunsplit
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SecretStr,
+    field_validator,
+    model_validator,
+)
+
+
+def normalize_provider_url(value: str) -> str:
+    """接受完整的 OpenAI 兼容 API 根地址，不接受 URL 内嵌凭证或查询参数。"""
+    cleaned = value.strip().rstrip("/")
+    try:
+        parts = urlsplit(cleaned)
+        hostname = parts.hostname
+        port = parts.port
+        if hostname:
+            hostname.encode("idna")
+    except (UnicodeError, ValueError) as exc:
+        raise ValueError("API 地址格式无效") from exc
+    if (
+        parts.scheme not in {"http", "https"}
+        or not parts.netloc
+        or not hostname
+        or any(character.isspace() or ord(character) < 33 for character in cleaned)
+        or "\\" in parts.netloc
+        or parts.username is not None
+        or parts.password is not None
+        or parts.query
+        or parts.fragment
+        or (port is not None and not 1 <= port <= 65535)
+    ):
+        raise ValueError("API 地址必须是 http(s) URL，不能包含账号、密码、查询参数或片段")
+    return urlunsplit((parts.scheme, parts.netloc, parts.path.rstrip("/"), "", ""))
+
+
+class ModelProviderDiscoverRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    base_url: str = Field(min_length=8, max_length=500)
+    api_key: SecretStr
+
+    @field_validator("base_url")
+    @classmethod
+    def validate_base_url(cls, value: str) -> str:
+        return normalize_provider_url(value)
+
+    @field_validator("api_key")
+    @classmethod
+    def validate_api_key(cls, value: SecretStr) -> SecretStr:
+        if not 1 <= len(value.get_secret_value()) <= 4096:
+            raise ValueError("API Key 长度必须在 1 到 4096 个字符之间")
+        return value
+
+
+class ModelProviderCreateRequest(ModelProviderDiscoverRequest):
+    name: str = Field(min_length=1, max_length=120)
+    models: list[str] = Field(default_factory=list, max_length=500)
+
+    @field_validator("name")
+    @classmethod
+    def trim_name(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("服务名称不能为空")
+        return cleaned
+
+
+class ModelProviderUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1, max_length=120)
+    base_url: str = Field(min_length=8, max_length=500)
+    api_key: SecretStr | None = None
+    models: list[str] | None = Field(default=None, max_length=500)
+
+    @field_validator("name")
+    @classmethod
+    def trim_name(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("服务名称不能为空")
+        return cleaned
+
+    @field_validator("base_url")
+    @classmethod
+    def validate_base_url(cls, value: str) -> str:
+        return normalize_provider_url(value)
+
+    @field_validator("api_key")
+    @classmethod
+    def validate_api_key(cls, value: SecretStr | None) -> SecretStr | None:
+        if value is not None and not 1 <= len(value.get_secret_value()) <= 4096:
+            raise ValueError("API Key 长度必须在 1 到 4096 个字符之间")
+        return value
+
+
+class ModelProviderUrlRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    base_url: str = Field(min_length=8, max_length=500)
+
+    @field_validator("base_url")
+    @classmethod
+    def validate_base_url(cls, value: str) -> str:
+        return normalize_provider_url(value)
 
 
 class Position(BaseModel):

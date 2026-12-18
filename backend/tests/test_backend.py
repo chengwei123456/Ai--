@@ -1,17 +1,21 @@
 """Regression coverage for generic graph execution, data mapping, and run APIs."""
 
 import os
+import sqlite3
 import tempfile
 import time
 
 os.environ.setdefault("AGENTCANVAS_DATA_DIR", tempfile.mkdtemp(prefix="agentcanvas-tests-"))
 os.environ.setdefault("AGENTCANVAS_AGENT_MODE", "mock")
 
+import pytest
 from fastapi.testclient import TestClient
 
+from app.database import DATA_DIR
 from app.engine.graph import GraphValidationError, next_step, validate_graph
 from app.main import app
 from app.schemas import Workflow
+from app.security import decrypt_secret
 
 
 def sample_workflow() -> dict:
@@ -82,6 +86,214 @@ def test_graph_rejects_secrets_inside_workflow_node_config():
     raw["nodes"][1]["config"]["api_key"] = "must-not-be-stored"
     with _raises_graph_error("凭证"):
         validate_graph(Workflow.model_validate(raw))
+
+    raw = sample_workflow()
+    raw["nodes"][1]["config"]["provider_options"] = [{"api-key": "nested-secret"}]
+    with _raises_graph_error("凭证"):
+        validate_graph(Workflow.model_validate(raw))
+
+
+def test_graph_requires_saved_provider_and_model_for_openai_agent():
+    raw = sample_workflow()
+    raw["nodes"][1]["config"] = {"provider": "openai_compatible"}
+    with _raises_graph_error("已保存的模型服务"):
+        validate_graph(Workflow.model_validate(raw))
+
+
+def test_model_provider_key_is_encrypted_and_used_by_agent(monkeypatch):
+    import app.engine.agents as agents_module
+    import app.routes_model_providers as provider_routes
+
+    async def fake_discover(base_url: str, api_key: str) -> list[str]:
+        assert base_url == "https://provider.example/v1"
+        assert api_key == "test-secret-key-1234"
+        return ["model-a", "model-b"]
+
+    class FakeResponse:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"choices": [{"message": {"content": '{"answer":"ok"}'}}], "usage": {"total_tokens": 3}}
+
+    class FakeAsyncClient:
+        def __init__(self, **_kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def post(self, url, *, headers, json):
+            assert url == "https://provider.example/v1/chat/completions"
+            assert headers["Authorization"] == "Bearer test-secret-key-1234"
+            assert json["model"] == "model-a"
+            return FakeResponse()
+
+    monkeypatch.setattr(provider_routes, "fetch_model_ids", fake_discover)
+    monkeypatch.setattr(agents_module.httpx, "AsyncClient", FakeAsyncClient)
+
+    async def allow_test_destination(_base_url: str) -> None:
+        return None
+
+    monkeypatch.setattr(agents_module, "validate_provider_destination", allow_test_destination)
+    key = "test-secret-key-1234"
+    with TestClient(app) as client:
+        discovered = client.post(
+            "/api/model-providers/discover",
+            json={"base_url": "https://provider.example/v1/", "api_key": key},
+        )
+        assert discovered.status_code == 200
+        assert discovered.json() == {"models": ["model-a", "model-b"]}
+        assert key not in discovered.text
+        oversized_key = "z" * 4097
+        invalid_key = client.post(
+            "/api/model-providers/discover",
+            json={"base_url": "https://provider.example/v1", "api_key": oversized_key},
+        )
+        assert invalid_key.status_code == 422
+        assert oversized_key not in invalid_key.text
+
+        created = client.post(
+            "/api/model-providers",
+            json={
+                "name": "Test Provider",
+                "base_url": "https://provider.example/v1",
+                "api_key": key,
+                "models": discovered.json()["models"],
+            },
+        )
+        assert created.status_code == 201, created.text
+        provider = created.json()
+        assert provider["has_api_key"] is True
+        assert provider["api_key_hint"] == "1234"
+        assert "api_key" not in provider
+        assert key not in created.text
+
+        refreshed = client.post(f"/api/model-providers/{provider['id']}/refresh")
+        assert refreshed.status_code == 200
+        assert refreshed.json()["models"] == ["model-a", "model-b"]
+        assert key not in refreshed.text
+
+        with sqlite3.connect(DATA_DIR / "agentcanvas.db") as connection:
+            encrypted_key = connection.execute(
+                "SELECT api_key_encrypted FROM model_providers WHERE id = ?", (provider["id"],)
+            ).fetchone()[0]
+        assert key not in encrypted_key
+        assert decrypt_secret(encrypted_key) == key
+
+        workflow = {
+            "schema_version": 1,
+            "nodes": [
+                {"id": "start", "kind": "start", "position": {"x": 0, "y": 0}, "config": {}},
+                {
+                    "id": "agent", "kind": "agent", "position": {"x": 1, "y": 0},
+                    "config": {
+                        "provider": "openai_compatible",
+                        "model_provider_id": provider["id"],
+                        "model_id": "model-a",
+                        "input_mapping": {"task": "$run.requirement"},
+                    },
+                },
+                {"id": "end", "kind": "end", "position": {"x": 2, "y": 0}, "config": {}},
+            ],
+            "edges": [
+                {"id": "e1", "source": "start", "port": "next", "target": "agent"},
+                {"id": "e2", "source": "agent", "port": "next", "target": "end"},
+            ],
+        }
+        run_id = start_run(client, workflow)
+        run = wait_for_status(client, run_id, "completed")
+        agent_run = next(item for item in run["node_runs"] if item["node_id"] == "agent")
+        assert agent_run["output"]["data"] == {"answer": "ok"}
+        assert key not in str(run["snapshot"])
+        assert key not in str(agent_run)
+
+        updated = client.put(
+            f"/api/model-providers/{provider['id']}",
+            json={"name": "Renamed Provider", "base_url": "https://provider.example/v1", "models": ["model-a"]},
+        )
+        assert updated.status_code == 200
+        assert updated.json()["name"] == "Renamed Provider"
+        assert updated.json()["api_key_hint"] == "1234"
+        deleted = client.delete(f"/api/model-providers/{provider['id']}")
+        assert deleted.status_code == 204
+        assert client.get("/api/model-providers").json()["items"] == []
+
+
+@pytest.mark.asyncio
+async def test_provider_destination_rejects_private_addresses_and_private_dns(monkeypatch):
+    import app.provider_service as providers
+
+    with pytest.raises(providers.ProviderServiceError, match="公网 IP"):
+        await providers.validate_provider_destination("http://127.0.0.1/v1")
+    with pytest.raises(providers.ProviderServiceError, match="本机"):
+        await providers.validate_provider_destination("http://service.local/v1")
+
+    private_record = (None, None, None, "", ("10.0.0.8", 443))
+    monkeypatch.setattr(providers.socket, "getaddrinfo", lambda *_args: [private_record])
+    with pytest.raises(providers.ProviderServiceError, match="公网 IP"):
+        await providers.validate_provider_destination("https://provider.example/v1")
+
+
+@pytest.mark.asyncio
+async def test_model_discovery_caps_response_and_never_follows_redirects(monkeypatch):
+    import app.provider_service as providers
+
+    async def allow_test_destination(_base_url: str) -> None:
+        return None
+
+    monkeypatch.setattr(providers, "validate_provider_destination", allow_test_destination)
+
+    class FakeResponse:
+        def __init__(self, chunks):
+            self.chunks = chunks
+            self.headers = {"content-length": "2"}
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        def raise_for_status(self):
+            return None
+
+        async def aiter_bytes(self):
+            for chunk in self.chunks:
+                yield chunk
+
+    class FakeAsyncClient:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        def stream(self, method, url, *, headers, follow_redirects):
+            assert method == "GET"
+            assert url == "https://provider.example/v1/models"
+            assert headers["Authorization"] == "Bearer synthetic-test-key"
+            assert follow_redirects is False
+            assert self.kwargs["timeout"].connect == 8
+            return FakeResponse([b'{"data":[{"id":"model-x"}]}'])
+
+    monkeypatch.setattr(providers.httpx, "AsyncClient", FakeAsyncClient)
+    assert await providers.fetch_model_ids("https://provider.example/v1", "synthetic-test-key") == ["model-x"]
+
+    class OversizedFakeAsyncClient(FakeAsyncClient):
+        def stream(self, method, url, *, headers, follow_redirects):
+            assert follow_redirects is False
+            return FakeResponse([b"x" * (providers.MAX_MODEL_LIST_BYTES + 1)])
+
+    monkeypatch.setattr(providers.httpx, "AsyncClient", OversizedFakeAsyncClient)
+    with pytest.raises(providers.ProviderServiceError, match="2 MiB"):
+        await providers.fetch_model_ids("https://provider.example/v1", "synthetic-test-key")
 
 
 class _raises_graph_error:

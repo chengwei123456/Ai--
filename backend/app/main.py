@@ -3,13 +3,17 @@
 import asyncio
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 
 from app.database import close_database, initialize_database
-from app.run_manager import RunManager
-from app.routes_runs import router as runs_router
 from app.routes_events import router as events_router
+from app.routes_model_providers import router as model_providers_router
+from app.routes_runs import router as runs_router
 from app.routes_workflows import router as workflows_router
+from app.run_manager import RunManager
 
 manager = RunManager()
 
@@ -31,8 +35,22 @@ async def lifespan(_: FastAPI):
 app = FastAPI(title="AgentCanvas API", version="0.2.0", lifespan=lifespan)
 app.state.manager = manager
 app.include_router(workflows_router)
+app.include_router(model_providers_router)
 app.include_router(runs_router)
 app.include_router(events_router)
+
+
+@app.exception_handler(RequestValidationError)
+async def redact_sensitive_validation_inputs(_: Request, exc: RequestValidationError):
+    """FastAPI 默认会把校验失败的 input 放进响应；API Key 路径必须先脱敏。"""
+    errors = []
+    for original in exc.errors():
+        error = dict(original)
+        location = error.get("loc", ())
+        if any(str(part).lower().replace("_", "").replace("-", "") == "apikey" for part in location):
+            error["input"] = "[REDACTED]"
+        errors.append(error)
+    return JSONResponse(status_code=422, content=jsonable_encoder({"detail": errors}))
 
 
 @app.get("/api/health")

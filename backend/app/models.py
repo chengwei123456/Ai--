@@ -14,6 +14,21 @@ class Base(DeclarativeBase):
     pass
 
 
+class ModelProviderRecord(Base):
+    """已保存的 OpenAI 兼容模型服务；API Key 字段只保存密文。"""
+
+    __tablename__ = "model_providers"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    name: Mapped[str] = mapped_column(String(120))
+    base_url: Mapped[str] = mapped_column(String(500))
+    api_key_encrypted: Mapped[str] = mapped_column(Text)
+    api_key_hint: Mapped[str] = mapped_column(String(8), default="")
+    models_json: Mapped[str] = mapped_column(Text, default="[]")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, onupdate=utc_now)
+
+
 class WorkflowRecord(Base):
     __tablename__ = "workflows"
     __table_args__ = (UniqueConstraint("id", "version", name="uq_workflow_version"),)

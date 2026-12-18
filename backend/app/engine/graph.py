@@ -81,17 +81,22 @@ def validate_graph(workflow: Workflow) -> None:
 
     # 输入映射只能读取运行输入或当前节点的上游结果，避免隐式前向依赖。
     for node in workflow.nodes:
-        secret_fields = {"api_key", "secret", "access_token", "authorization"}
-        exposed = [key for key in node.config if key.lower() in secret_fields]
-        if exposed:
-            errors.append(f"节点 {node.id} 不能把凭证写入工作流配置，请使用服务端环境变量")
+        if _contains_inline_secret(node.config):
+            errors.append(f"节点 {node.id} 不能把凭证写入工作流配置，请使用已保存的模型服务")
         if node.kind == "agent":
-            provider = node.config.get("provider", "default")
-            if not isinstance(provider, str) or provider not in {"default", "mock", "openai", "openai_compatible"}:
+            provider = node.config.get("provider", "mock")
+            if not isinstance(provider, str) or provider not in {"mock", "openai_compatible"}:
                 errors.append(f"Agent 节点 {node.id} 的 Provider 不受支持")
+            provider_id = node.config.get("model_provider_id")
+            if provider == "openai_compatible" and (
+                not isinstance(provider_id, str) or not provider_id.strip() or len(provider_id) > 36
+            ):
+                errors.append(f"Agent 节点 {node.id} 需要选择一个已保存的模型服务")
             model_id = node.config.get("model_id")
             if model_id is not None and (not isinstance(model_id, str) or len(model_id) > 200):
                 errors.append(f"Agent 节点 {node.id} 的 model_id 必须是 200 字符以内的模型名称")
+            if provider == "openai_compatible" and (not isinstance(model_id, str) or not model_id.strip()):
+                errors.append(f"Agent 节点 {node.id} 需要选择一个模型")
             prompt = node.config.get("prompt")
             if prompt is not None and (not isinstance(prompt, str) or len(prompt) > 12000):
                 errors.append(f"Agent 节点 {node.id} 的 prompt 必须是 12000 字符以内的文本")
@@ -203,6 +208,19 @@ def _walk(
                 visited.add(neighbor)
                 queue.append(neighbor)
     return visited
+
+
+def _contains_inline_secret(value: object) -> bool:
+    """递归检查节点配置，避免把密钥藏进嵌套对象或改用连字符命名。"""
+    if isinstance(value, dict):
+        sensitive_names = {"apikey", "secret", "accesstoken", "authorization", "credential", "clientsecret"}
+        for key, nested in value.items():
+            normalized = str(key).lower().replace("_", "").replace("-", "")
+            if normalized in sensitive_names or _contains_inline_secret(nested):
+                return True
+    elif isinstance(value, list):
+        return any(_contains_inline_secret(item) for item in value)
+    return False
 
 
 def _has_cycle(workflow: Workflow) -> bool:
