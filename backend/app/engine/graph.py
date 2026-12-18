@@ -1,0 +1,170 @@
+"""对用户可编辑的有向图做安全校验，并只根据连线寻找下一个节点。
+
+画布坐标不会参与执行顺序。普通流程必须是 DAG；唯一允许的循环由 retry
+节点显式创建，调度时再用每次运行独立的计数器限制循环次数。
+"""
+
+from collections import defaultdict, deque
+
+from app.schemas import Edge, Workflow
+
+
+class GraphValidationError(ValueError):
+    """包含一组可直接展示给画布用户的工作流规则错误。"""
+
+    def __init__(self, errors: list[str]):
+        self.errors = errors
+        super().__init__("；".join(errors))
+
+
+def validate_graph(workflow: Workflow) -> None:
+    """拒绝引用错误、歧义出口、不可达节点和非受控循环。"""
+    errors: list[str] = []
+    nodes = {node.id: node for node in workflow.nodes}
+    if len(nodes) != len(workflow.nodes):
+        errors.append("节点 ID 不能重复")
+    edge_ids = [edge.id for edge in workflow.edges]
+    if len(set(edge_ids)) != len(edge_ids):
+        errors.append("连线 ID 不能重复")
+
+    starts = [node for node in workflow.nodes if node.kind == "start"]
+    ends = [node for node in workflow.nodes if node.kind == "end"]
+    if len(starts) != 1:
+        errors.append("工作流需要且只能有一个开始节点")
+    if not ends:
+        errors.append("工作流至少需要一个交付节点")
+
+    outgoing: dict[str, list[Edge]] = defaultdict(list)
+    incoming: dict[str, list[Edge]] = defaultdict(list)
+    edge_keys: set[tuple[str, str, str]] = set()
+    for edge in workflow.edges:
+        source = nodes.get(edge.source)
+        target = nodes.get(edge.target)
+        if source is None or target is None:
+            missing = edge.source if source is None else edge.target
+            errors.append(f"连线 {edge.id} 引用了不存在的节点 {missing}")
+            continue
+        if edge.source == edge.target:
+            errors.append(f"连线 {edge.id} 不能连接节点自身")
+        key = (edge.source, edge.port, edge.target)
+        if key in edge_keys:
+            errors.append(f"连线 {edge.id} 与其他连线重复")
+        edge_keys.add(key)
+
+        valid_port = (
+            edge.port in {"true", "false"}
+            if source.kind == "condition"
+            else edge.port == "next" and source.kind != "end"
+        )
+        if not valid_port:
+            errors.append(f"节点 {source.id} 的出口 {edge.port} 无效")
+        outgoing[edge.source].append(edge)
+        incoming[edge.target].append(edge)
+
+    for node in workflow.nodes:
+        if node.kind == "start" and incoming[node.id]:
+            errors.append(f"开始节点 {node.id} 不能有输入连线")
+        if node.kind != "start" and not incoming[node.id]:
+            errors.append(f"节点 {node.id} 没有上游输入")
+        if node.kind == "condition":
+            ports = {edge.port for edge in outgoing[node.id]}
+            for required in ("true", "false"):
+                if required not in ports:
+                    errors.append(f"判断节点 {node.id} 缺少 {required} 出口")
+        elif node.kind != "end" and not outgoing[node.id]:
+            errors.append(f"节点 {node.id} 没有后续出口")
+
+    for source_id, edges in outgoing.items():
+        ports = [edge.port for edge in edges]
+        if len(ports) != len(set(ports)):
+            errors.append(f"节点 {source_id} 的同一出口连接了多条连线")
+
+    # retry 入边只能来自 condition 的失败出口，出边必须回到可执行的 Agent。
+    for node in workflow.nodes:
+        if node.kind != "retry":
+            continue
+        for edge in incoming[node.id]:
+            source = nodes.get(edge.source)
+            if source is not None and (source.kind != "condition" or edge.port != "false"):
+                errors.append(f"重试节点 {node.id} 只能接收判断节点的 false 出口")
+        for edge in outgoing[node.id]:
+            target = nodes.get(edge.target)
+            if target is not None and target.kind != "agent":
+                errors.append(f"重试节点 {node.id} 必须回到 AI Agent")
+        if len(outgoing[node.id]) > 1:
+            errors.append(f"重试节点 {node.id} 只能有一个 next 出口")
+        limit = node.config.get("max_retries", 0)
+        if not isinstance(limit, int) or isinstance(limit, bool) or not 0 <= limit <= 5:
+            errors.append(f"重试节点 {node.id} 的 max_retries 必须是 0 到 5 的整数")
+
+    if starts:
+        reachable = _walk([starts[0].id], outgoing)
+        for node in workflow.nodes:
+            if node.id not in reachable:
+                errors.append(f"节点 {node.id} 无法从开始节点到达")
+        can_reach_end = _walk([node.id for node in ends], incoming, reverse=True)
+        for node in workflow.nodes:
+            if node.id not in can_reach_end:
+                errors.append(f"节点 {node.id} 无法到达交付节点")
+
+    # 删除 retry 出边后必须无环，因此所有循环都必然经过受预算控制的 retry 节点。
+    if _has_cycle(workflow):
+        errors.append("工作流包含不受有限重试节点控制的循环")
+
+    if errors:
+        raise GraphValidationError(list(dict.fromkeys(errors)))
+
+
+def next_step(workflow: Workflow, current_node_id: str, output_port: str = "next") -> str | None:
+    """按 source 与出口查找唯一后继；绝不按节点数组顺序猜测。"""
+    matches = [
+        edge.target
+        for edge in workflow.edges
+        if edge.source == current_node_id and edge.port == output_port
+    ]
+    if len(matches) > 1:
+        raise GraphValidationError(
+            [f"节点 {current_node_id} 的出口 {output_port} 对应多条连线"]
+        )
+    return matches[0] if matches else None
+
+
+def _walk(
+    initial: list[str],
+    adjacency: dict[str, list[Edge]],
+    *,
+    reverse: bool = False,
+) -> set[str]:
+    visited = set(initial)
+    queue = deque(initial)
+    while queue:
+        current = queue.popleft()
+        for edge in adjacency.get(current, []):
+            neighbor = edge.source if reverse else edge.target
+            if neighbor not in visited:
+                visited.add(neighbor)
+                queue.append(neighbor)
+    return visited
+
+
+def _has_cycle(workflow: Workflow) -> bool:
+    nodes = {node.id: node for node in workflow.nodes}
+    adjacency: dict[str, list[str]] = defaultdict(list)
+    indegree = {node.id: 0 for node in workflow.nodes}
+    for edge in workflow.edges:
+        if nodes.get(edge.source) and nodes[edge.source].kind == "retry":
+            continue
+        if edge.source not in nodes or edge.target not in nodes:
+            continue
+        adjacency[edge.source].append(edge.target)
+        indegree[edge.target] += 1
+    queue = deque(node_id for node_id, degree in indegree.items() if degree == 0)
+    visited = 0
+    while queue:
+        current = queue.popleft()
+        visited += 1
+        for target in adjacency[current]:
+            indegree[target] -= 1
+            if indegree[target] == 0:
+                queue.append(target)
+    return visited != len(nodes)

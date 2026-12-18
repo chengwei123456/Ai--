@@ -1,0 +1,5 @@
+{
+  "requirement": "提示在最后一次点击后 3 秒消失，淡出时再点击也要重新计时",
+  "test_results": [false, true],
+  "max_retries": 2
+}

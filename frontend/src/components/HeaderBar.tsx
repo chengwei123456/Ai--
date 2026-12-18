@@ -1,0 +1,36 @@
+import { useRef, type ChangeEvent } from 'react'
+import { CheckCircle2, ChevronDown, Download, MoreHorizontal, Play, Upload, Workflow } from 'lucide-react'
+
+type HeaderBarProps = {
+  savedAt: string
+  running: boolean
+  onImport: (file: File) => void
+  onExport: () => void
+  onValidate: () => void
+  onRun: () => void
+  onToggleHistory: () => void
+}
+
+export function HeaderBar({ savedAt, running, onImport, onExport, onValidate, onRun, onToggleHistory }: HeaderBarProps) {
+  const fileInput = useRef<HTMLInputElement>(null)
+
+  const handleImport = (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0]
+    if (file) onImport(file)
+    event.target.value = ''
+  }
+
+  return <header className="topbar">
+    <div className="brand-lockup"><div className="brand-mark"><Workflow size={18} strokeWidth={2.3} /></div><span>agent<span className="brand-light">canvas</span></span><span className="build-tag">STUDIO</span></div>
+    <div className="workspace-crumb"><span>工作区</span><ChevronDown size={13} /><span className="crumb-divider">/</span><span className="crumb-current">研发流程</span><span className="draft-pill"><i />草稿</span></div>
+    <div className="topbar-actions">
+      <span className="save-status"><i className="save-dot" />{savedAt}</span>
+      <button className="icon-button top-icon" title="导入 JSON" onClick={() => fileInput.current?.click()}><Upload size={16} /></button>
+      <button className="icon-button top-icon" title="导出 JSON" onClick={onExport}><Download size={16} /></button>
+      <button className="button button-quiet" onClick={onValidate}><CheckCircle2 size={15} />校验</button>
+      <button className="button button-run" onClick={onRun} disabled={running}><Play size={14} fill="currentColor" />{running ? '演示中' : '运行演示'}</button>
+      <button className="icon-button top-icon more-top" title="更多操作" onClick={onToggleHistory}><MoreHorizontal size={18} /></button>
+    </div>
+    <input ref={fileInput} type="file" accept="application/json,.json" hidden onChange={handleImport} />
+  </header>
+}
