@@ -1,0 +1,5 @@
+# Local IDE project settings
+.idea/
+
+# Visual verification screenshots kept in the local workspace
+*-check.png
