@@ -9,7 +9,7 @@ from app.database import SessionFactory
 from app.engine.graph import GraphValidationError, validate_graph
 from app.models import WorkflowRecord
 from app.run_manager import from_json
-from app.schemas import Workflow, WorkflowSaveRequest
+from app.schemas import Workflow, WorkflowRenameRequest, WorkflowSaveRequest
 
 router = APIRouter(prefix="/api/workflows", tags=["workflows"])
 
@@ -36,16 +36,22 @@ async def save_workflow(request: WorkflowSaveRequest):
             select(func.max(WorkflowRecord.version)).where(WorkflowRecord.id == workflow_id)
         )
         version = (latest or 0) + 1
-        session.add(
-            WorkflowRecord(
-                id=workflow_id,
-                name=request.name,
-                version=version,
-                graph_json=request.graph.model_dump_json(),
-            )
+        record = WorkflowRecord(
+            id=workflow_id,
+            name=request.name,
+            version=version,
+            graph_json=request.graph.model_dump_json(),
         )
+        session.add(record)
         await session.commit()
-    return {"id": workflow_id, "name": request.name, "version": version, "graph": request.graph.model_dump()}
+        await session.refresh(record)
+    return {
+        "id": workflow_id,
+        "name": request.name,
+        "version": version,
+        "created_at": record.created_at,
+        "graph": request.graph.model_dump(),
+    }
 
 
 @router.get("")
@@ -72,6 +78,38 @@ async def get_workflow(workflow_id: str, version: int | None = Query(default=Non
     if record is None:
         raise HTTPException(status_code=404, detail="工作流不存在")
     return _workflow_payload(record, include_graph=True)
+
+
+@router.get("/{workflow_id}/versions")
+async def list_workflow_versions(workflow_id: str):
+    async with SessionFactory() as session:
+        rows = (
+            await session.scalars(
+                select(WorkflowRecord)
+                .where(WorkflowRecord.id == workflow_id)
+                .order_by(desc(WorkflowRecord.version))
+            )
+        ).all()
+    if not rows:
+        raise HTTPException(status_code=404, detail="工作流不存在")
+    return {"items": [_workflow_payload(row, include_graph=False) for row in rows]}
+
+
+@router.patch("/{workflow_id}")
+async def rename_workflow(workflow_id: str, request: WorkflowRenameRequest):
+    async with SessionFactory() as session:
+        rows = (
+            await session.scalars(
+                select(WorkflowRecord).where(WorkflowRecord.id == workflow_id)
+            )
+        ).all()
+        if not rows:
+            raise HTTPException(status_code=404, detail="工作流不存在")
+        # 名称属于工作流本身，历史版本列表统一展示当前名称。
+        for row in rows:
+            row.name = request.name
+        await session.commit()
+    return {"id": workflow_id, "name": request.name}
 
 
 def _workflow_payload(record: WorkflowRecord, *, include_graph: bool) -> dict:

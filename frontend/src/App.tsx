@@ -8,11 +8,14 @@ import { HeaderBar } from './components/HeaderBar'
 import { NodeInspector } from './components/NodeInspector'
 import { NodePalette } from './components/NodePalette'
 import { WorkflowCanvas } from './components/WorkflowCanvas'
-import { cancelRun, checkApiHealth, createRun, decideRun, getRun, listRuns, saveWorkflow, subscribeToRun, validateWorkflow, type ApprovalRequest, type RunStatus, type RunStreamEvent, type RunSummary } from './lib/api'
+import { WorkflowManager } from './components/WorkflowManager'
+import { cancelRun, checkApiHealth, createRun, decideRun, getRun, listRuns, saveWorkflow, subscribeToRun, validateWorkflow, type ApprovalRequest, type RunStatus, type RunStreamEvent, type RunSummary, type SavedWorkflow } from './lib/api'
 import { DRAFT_KEY, initialWorkflow, loadWorkflow, makeEdge, makeNode, nodeMeta, parseWorkflow, serializeWorkflow, validateWorkflowData } from './lib/workflow'
 import type { CanvasNode, NodeData, NodeKind, RunEvent } from './types/workflow'
 
 const WORKFLOW_ID_KEY = 'agent-canvas:workflow-id:v1'
+const WORKFLOW_NAME_KEY = 'agent-canvas:workflow-name:v1'
+const WORKFLOW_VERSION_KEY = 'agent-canvas:workflow-version:v1'
 const DEFAULT_REQUIREMENT = '提示在最后一次点击后 3 秒消失，淡出时再次点击也要重新计时'
 const ACTIVE_RUN_STATUSES = new Set<RunStatus>(['queued', 'running', 'waiting_approval'])
 
@@ -35,6 +38,9 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<'config' | 'runs'>('config')
   const [toast, setToast] = useState('')
   const [savedAt, setSavedAt] = useState(initial.restored ? '已恢复本地草稿' : '本地草稿已同步')
+  const [workflowName, setWorkflowName] = useState(localStorage.getItem(WORKFLOW_NAME_KEY) ?? '多 AI 研发工作流')
+  const [workflowVersion, setWorkflowVersion] = useState(Number(localStorage.getItem(WORKFLOW_VERSION_KEY)) || undefined)
+  const [currentWorkflowId, setCurrentWorkflowId] = useState(localStorage.getItem(WORKFLOW_ID_KEY) ?? undefined)
   const [apiStatus, setApiStatus] = useState<'idle' | 'ok' | 'offline'>('idle')
   const [events, setEvents] = useState<RunEvent[]>([])
   const [runs, setRuns] = useState<RunSummary[]>([])
@@ -47,6 +53,7 @@ export default function App() {
   const [showHistory, setShowHistory] = useState(false)
   const [activeEdgeId, setActiveEdgeId] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
+  const [showWorkflowManager, setShowWorkflowManager] = useState(false)
   const eventSourceClose = useRef<(() => void) | null>(null)
   const streamGeneration = useRef(0)
   const workflowId = useRef(localStorage.getItem(WORKFLOW_ID_KEY) ?? undefined)
@@ -234,9 +241,13 @@ export default function App() {
     localStorage.setItem(DRAFT_KEY, JSON.stringify(draft))
     setSaving(true)
     try {
-      const saved = await saveWorkflow(draft, workflowId.current)
+      const saved = await saveWorkflow(draft, workflowId.current, workflowName)
       workflowId.current = saved.id
+      setCurrentWorkflowId(saved.id)
+      setWorkflowVersion(saved.version)
       localStorage.setItem(WORKFLOW_ID_KEY, saved.id)
+      localStorage.setItem(WORKFLOW_NAME_KEY, workflowName)
+      localStorage.setItem(WORKFLOW_VERSION_KEY, String(saved.version))
       setSavedAt(`服务端版本 v${saved.version}`)
       setApiStatus('ok')
       notify(`工作流已保存到服务端（v${saved.version}）`)
@@ -246,7 +257,30 @@ export default function App() {
     } finally {
       setSaving(false)
     }
-  }, [edges, nodes, notify])
+  }, [edges, nodes, notify, workflowName])
+
+  const loadManagedWorkflow = useCallback((workflow: SavedWorkflow) => {
+    const graph = parseWorkflow(workflow.graph)
+    setNodes(graph.nodes)
+    setEdges(graph.edges)
+    setSelectedId(graph.nodes[0]?.id ?? '')
+    setActiveEdgeId(null)
+    workflowId.current = workflow.id
+    setCurrentWorkflowId(workflow.id)
+    setWorkflowName(workflow.name)
+    setWorkflowVersion(workflow.version)
+    localStorage.setItem(WORKFLOW_ID_KEY, workflow.id)
+    localStorage.setItem(WORKFLOW_NAME_KEY, workflow.name)
+    localStorage.setItem(WORKFLOW_VERSION_KEY, String(workflow.version))
+    setSavedAt(`已加载版本 v${workflow.version}`)
+    setShowWorkflowManager(false)
+  }, [setEdges, setNodes])
+
+  const renameManagedWorkflow = useCallback((id: string, name: string) => {
+    if (workflowId.current !== id) return
+    setWorkflowName(name)
+    localStorage.setItem(WORKFLOW_NAME_KEY, name)
+  }, [])
 
   const connect = useCallback((connection: Connection) => {
     if (!connection.source || !connection.target || connection.source === connection.target) return
@@ -322,7 +356,7 @@ export default function App() {
     setActiveEdgeId(null)
     setNodes((current) => current.map((node) => ({ ...node, data: { ...node.data, status: 'idle' } })))
     try {
-      const created = await createRun(draft, requirement.trim())
+      const created = await createRun(draft, requirement.trim(), workflowName)
       setApiStatus('ok')
       await refreshRuns()
       void openRun(created.id)
@@ -332,7 +366,7 @@ export default function App() {
       setApiStatus('offline')
       notify(error instanceof Error ? error.message : '无法启动后端运行')
     }
-  }, [edges, nodes, notify, openRun, refreshRuns, requirement, running, setNodes])
+  }, [edges, nodes, notify, openRun, refreshRuns, requirement, running, setNodes, workflowName])
 
   const stopRun = useCallback(async () => {
     if (!runId) return
@@ -380,6 +414,7 @@ export default function App() {
 
   return <main className="app-shell">
     <HeaderBar
+      workflowName={workflowName}
       savedAt={saving ? '正在保存到服务端…' : savedAt}
       running={running}
       onImport={importJson}
@@ -388,6 +423,7 @@ export default function App() {
       onRun={startRun}
       onCancel={stopRun}
       onToggleHistory={() => setShowHistory((value) => !value)}
+      onManageWorkflow={() => setShowWorkflowManager(true)}
     />
     <div className="workspace">
       <NodePalette
@@ -395,8 +431,10 @@ export default function App() {
         onRestoreExample={resetWorkflow}
         onOpenRuns={() => setActiveTab('runs')}
         onOpenModels={() => notify('模型由后端的 AGENTCANVAS_AGENT_MODE 和节点配置控制')}
+        onOpenWorkflows={() => setShowWorkflowManager(true)}
       />
       <WorkflowCanvas
+        workflowName={workflowName}
         nodes={nodes}
         edges={edges}
         activeEdgeId={activeEdgeId}
@@ -442,6 +480,14 @@ export default function App() {
         onNotify={notify}
       />
     </div>
+    <WorkflowManager
+      open={showWorkflowManager}
+      currentWorkflowId={currentWorkflowId}
+      currentVersion={workflowVersion}
+      onClose={() => setShowWorkflowManager(false)}
+      onLoad={loadManagedWorkflow}
+      onRename={renameManagedWorkflow}
+    />
     <AnimatePresence>{toast && <motion.div className="toast" initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: 8 }}><CheckCircle2 size={15} />{toast}</motion.div>}</AnimatePresence>
   </main>
 }

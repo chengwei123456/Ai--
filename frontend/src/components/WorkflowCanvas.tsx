@@ -12,12 +12,13 @@ import {
   type OnNodesChange,
   type ReactFlowInstance,
 } from '@xyflow/react'
-import { Activity, ArrowDownToLine, CircleHelp, Copy, MousePointer2, Plus, Save, Workflow } from 'lucide-react'
+import { Activity, ArrowDownToLine, CircleHelp, Copy, MousePointer2, Plus, Save, Trash2, Workflow } from 'lucide-react'
 import { nodeMeta } from '../lib/workflow'
 import type { CanvasNode, NodeData, NodeKind } from '../types/workflow'
 import { workflowNodeTypes } from './workflowNodeTypes'
 
 type WorkflowCanvasProps = {
+  workflowName: string
   nodes: CanvasNode[]
   edges: Edge[]
   activeEdgeId: string | null
@@ -39,6 +40,7 @@ type WorkflowCanvasProps = {
 }
 
 export function WorkflowCanvas({
+  workflowName,
   nodes,
   edges,
   activeEdgeId,
@@ -68,27 +70,35 @@ export function WorkflowCanvas({
 
   const renderedEdges: Edge[] = edges.map((edge): Edge => {
     const isFlowing = edge.id === activeEdgeId
+    const isSelected = edge.selected === true
     return {
       ...edge,
       animated: isFlowing,
-      className: [edge.className, isFlowing ? 'flow-edge-active' : ''].filter(Boolean).join(' '),
+      className: [edge.className, isFlowing ? 'flow-edge-active' : '', isSelected ? 'edge-selected' : ''].filter(Boolean).join(' '),
       style: {
         ...edge.style,
-        stroke: isFlowing ? '#63b88e' : edge.style?.stroke,
-        strokeWidth: isFlowing ? 2.4 : edge.style?.strokeWidth,
+        stroke: isSelected ? '#d96643' : isFlowing ? '#63b88e' : edge.style?.stroke,
+        strokeWidth: isSelected ? 3.4 : isFlowing ? 2.4 : edge.style?.strokeWidth,
+        filter: isSelected ? 'drop-shadow(0 0 3px #d9664366)' : edge.style?.filter,
       },
     }
   })
+  const hasSelectedEdge = edges.some((edge) => edge.selected)
+
+  const deleteSelectedEdges = () => {
+    setEdges((current) => current.filter((edge) => !edge.selected))
+  }
 
   return <section className="editor-area">
     <div className="editor-toolbar">
-      <div className="flow-title"><span className="flow-title-icon"><Workflow size={16} /></span><div><b>多 AI 研发工作流</b><small>最后编辑于刚刚</small></div></div>
+      <div className="flow-title"><span className="flow-title-icon"><Workflow size={16} /></span><div><b>{workflowName}</b><small>最后编辑于刚刚</small></div></div>
       <div className="canvas-tools">
         <span className="tool-divider" />
         <button className="tool-button active" title="选择工具"><MousePointer2 size={15} /></button>
         <button className="tool-button" title="添加 Agent" onClick={() => onCreateNode('agent')}><Plus size={16} /></button>
         <span className="tool-divider" />
         <button className="tool-button" title="适应画布" onClick={() => flow?.fitView({ padding: 0.18, duration: 400 })}><ArrowDownToLine size={15} /></button>
+        {hasSelectedEdge && <button className="delete-edge-button" title="删除选中的连线" aria-label="删除选中的连线" onClick={deleteSelectedEdges}><Trash2 size={14} />删除连线</button>}
         <button className="tool-button" title="保存到服务端" onClick={onPersist}><Save size={15} /></button>
         <button className="tool-button" title="复制 JSON" onClick={onCopyJson}><Copy size={14} /></button>
         <span className="tool-divider" />

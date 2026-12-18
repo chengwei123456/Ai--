@@ -2,6 +2,7 @@ import { useRef, type ChangeEvent } from 'react'
 import { CheckCircle2, ChevronDown, Download, MoreHorizontal, Play, Square, Upload, Workflow } from 'lucide-react'
 
 type HeaderBarProps = {
+  workflowName: string
   savedAt: string
   running: boolean
   onImport: (file: File) => void
@@ -10,9 +11,10 @@ type HeaderBarProps = {
   onRun: () => void
   onCancel: () => void
   onToggleHistory: () => void
+  onManageWorkflow: () => void
 }
 
-export function HeaderBar({ savedAt, running, onImport, onExport, onValidate, onRun, onCancel, onToggleHistory }: HeaderBarProps) {
+export function HeaderBar({ workflowName, savedAt, running, onImport, onExport, onValidate, onRun, onCancel, onToggleHistory, onManageWorkflow }: HeaderBarProps) {
   const fileInput = useRef<HTMLInputElement>(null)
 
   const handleImport = (event: ChangeEvent<HTMLInputElement>) => {
@@ -23,7 +25,7 @@ export function HeaderBar({ savedAt, running, onImport, onExport, onValidate, on
 
   return <header className="topbar">
     <div className="brand-lockup"><div className="brand-mark"><Workflow size={18} strokeWidth={2.3} /></div><span>agent<span className="brand-light">canvas</span></span><span className="build-tag">STUDIO</span></div>
-    <div className="workspace-crumb"><span>工作区</span><ChevronDown size={13} /><span className="crumb-divider">/</span><span className="crumb-current">研发流程</span><span className="draft-pill"><i />草稿</span></div>
+    <button className="workspace-crumb" onClick={onManageWorkflow} title="打开工作流管理"><span>工作区</span><ChevronDown size={13} /><span className="crumb-divider">/</span><span className="crumb-current">{workflowName}</span><span className="draft-pill"><i />工作流</span></button>
     <div className="topbar-actions">
       <span className="save-status"><i className="save-dot" />{savedAt}</span>
       <button className="icon-button top-icon" title="导入 JSON" onClick={() => fileInput.current?.click()}><Upload size={16} /></button>

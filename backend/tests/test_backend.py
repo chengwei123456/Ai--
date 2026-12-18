@@ -164,6 +164,7 @@ def test_workflow_versions_are_persisted_and_run_snapshot_is_immutable():
         graph = sample_workflow()
         first = client.post("/api/workflows", json={"id": "demo", "name": "Demo", "graph": graph})
         assert first.status_code == 201
+        assert first.json()["created_at"]
         graph["nodes"][0]["config"]["title"] = "第二版开始"
         second = client.post("/api/workflows", json={"id": "demo", "name": "Demo", "graph": graph})
         assert second.json()["version"] == 2
@@ -175,4 +176,23 @@ def test_workflow_versions_are_persisted_and_run_snapshot_is_immutable():
         detail = client.get(f"/api/runs/{created.json()['id']}").json()
         assert detail["workflow_version"] == 1
         assert detail["snapshot"]["nodes"][0]["config"] == {}
+
+
+def test_workflow_manager_can_list_versions_and_rename_without_creating_a_version():
+    with TestClient(app) as client:
+        graph = sample_workflow()
+        first = client.post("/api/workflows", json={"id": "managed", "name": "旧名称", "graph": graph})
+        second = client.post("/api/workflows", json={"id": "managed", "name": "旧名称", "graph": graph})
+        assert first.status_code == 201
+        assert second.json()["version"] == 2
+
+        versions = client.get("/api/workflows/managed/versions")
+        assert versions.status_code == 200
+        assert [item["version"] for item in versions.json()["items"]] == [2, 1]
+
+        renamed = client.patch("/api/workflows/managed", json={"name": "新名称"})
+        assert renamed.status_code == 200
+        assert client.get("/api/workflows/managed").json()["name"] == "新名称"
+        assert client.get("/api/workflows/managed?version=1").json()["name"] == "新名称"
+        assert len(client.get("/api/workflows/managed/versions").json()["items"]) == 2
 

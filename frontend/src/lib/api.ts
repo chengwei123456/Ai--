@@ -13,6 +13,15 @@ export type RunSummary = {
   updated_at: string
 }
 
+export type WorkflowSummary = {
+  id: string
+  name: string
+  version: number
+  created_at: string
+}
+
+export type SavedWorkflow = WorkflowSummary & { graph: WorkflowDraft }
+
 export type ApprovalRequest = {
   node_id: string
   spec: { summary?: string; acceptance_criteria?: string[] } | null
@@ -61,17 +70,37 @@ export function validateWorkflow(workflow: WorkflowDraft) {
   })
 }
 
-export function saveWorkflow(workflow: WorkflowDraft, id?: string) {
-  return request<{ id: string; version: number }>('/workflows', {
+export function saveWorkflow(workflow: WorkflowDraft, id?: string, name = '多 AI 研发工作流') {
+  return request<{ id: string; name: string; version: number; created_at: string; graph: WorkflowDraft }>('/workflows', {
     method: 'POST',
-    body: JSON.stringify({ id, name: '多 AI 研发工作流', graph: workflow }),
+    body: JSON.stringify({ id, name, graph: workflow }),
   })
 }
 
-export function createRun(workflow: WorkflowDraft, requirement: string) {
+export function listWorkflows() {
+  return request<{ items: WorkflowSummary[] }>('/workflows')
+}
+
+export function listWorkflowVersions(id: string) {
+  return request<{ items: WorkflowSummary[] }>(`/workflows/${encodeURIComponent(id)}/versions`)
+}
+
+export function getWorkflow(id: string, version?: number) {
+  const query = version === undefined ? '' : `?version=${version}`
+  return request<SavedWorkflow>(`/workflows/${encodeURIComponent(id)}${query}`)
+}
+
+export function renameWorkflow(id: string, name: string) {
+  return request<{ id: string; name: string }>(`/workflows/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    body: JSON.stringify({ name }),
+  })
+}
+
+export function createRun(workflow: WorkflowDraft, requirement: string, name = '多 AI 研发工作流') {
   return request<{ id: string; status: RunStatus; created_at: string }>('/runs', {
     method: 'POST',
-    body: JSON.stringify({ workflow, name: '多 AI 研发工作流', requirement }),
+    body: JSON.stringify({ workflow, name, requirement }),
   })
 }
 

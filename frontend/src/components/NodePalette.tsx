@@ -8,9 +8,10 @@ type NodePaletteProps = {
   onRestoreExample: () => void
   onOpenRuns: () => void
   onOpenModels: () => void
+  onOpenWorkflows: () => void
 }
 
-export function NodePalette({ onCreateNode, onRestoreExample, onOpenRuns, onOpenModels }: NodePaletteProps) {
+export function NodePalette({ onCreateNode, onRestoreExample, onOpenRuns, onOpenModels, onOpenWorkflows }: NodePaletteProps) {
   const [query, setQuery] = useState('')
   const filtered = useMemo(() => paletteKinds.filter((kind) =>
     `${nodeMeta[kind].label} ${nodeMeta[kind].category}`.toLowerCase().includes(query.trim().toLowerCase()),
@@ -23,7 +24,7 @@ export function NodePalette({ onCreateNode, onRestoreExample, onOpenRuns, onOpen
 
   return <aside className="left-sidebar">
     <div className="side-section-heading"><span>工作区</span><button className="icon-button tiny-icon" title="恢复示例" onClick={onRestoreExample}><Plus size={15} /></button></div>
-    <button className="nav-item is-current"><LayoutTemplate size={15} /><span>工作流</span><span className="nav-count">04</span></button>
+    <button className="nav-item is-current" onClick={onOpenWorkflows}><LayoutTemplate size={15} /><span>工作流</span></button>
     <button className="nav-item" onClick={onOpenRuns}><History size={15} /><span>运行历史</span></button>
     <button className="nav-item" onClick={onOpenModels}><Settings2 size={15} /><span>模型与密钥</span></button>
     <div className="sidebar-divider" />
