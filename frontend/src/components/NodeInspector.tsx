@@ -122,6 +122,10 @@ export function NodeInspector({
           <label>项目目录</label>
           <button className="project-folder-button" type="button" onClick={onChooseProjectDirectory}><FolderOpen size={13} />{projectDirectoryName || '选择项目文件夹'}</button>
         </div>}
+        {selected.data.kind === 'start' && <div className="field-group">
+          <label htmlFor="start-task">本次任务</label>
+          <textarea id="start-task" className="field-input prompt-input" value={requirement} onChange={(event) => onRequirementChange(event.target.value)} rows={4} placeholder="描述需要在所选项目文件夹中完成的任务" disabled={running} />
+        </div>}
         {selected.data.kind === 'agent' && <>
           <div className="field-group"><label htmlFor="agent-provider">模型服务</label><div className="select-wrap"><select id="agent-provider" className="field-input" value={selected.data.provider === 'mock' ? 'mock' : String(selected.data.model_provider_id ?? '')} onChange={(event) => {
             const providerId = event.target.value
@@ -183,7 +187,6 @@ export function NodeInspector({
       approval={approval}
       decisionBusy={decisionBusy}
       events={events}
-      onRequirementChange={onRequirementChange}
       onRun={onRun}
       onCancel={onCancel}
       onDecision={onDecision}

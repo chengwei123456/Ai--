@@ -12,7 +12,6 @@ type RunPanelProps = {
   approval: ApprovalRequest | null
   decisionBusy: boolean
   events: RunEvent[]
-  onRequirementChange: (value: string) => void
   onRun: () => void
   onCancel: () => void
   onDecision: (decision: 'approve' | 'reject', criteria: string[]) => void
@@ -32,7 +31,6 @@ export function RunPanel({
   approval,
   decisionBusy,
   events,
-  onRequirementChange,
   onRun,
   onCancel,
   onDecision,
@@ -58,8 +56,6 @@ export function RunPanel({
     </div>
 
     {!running && <div className="run-requirement">
-      <label htmlFor="run-requirement">本次需求</label>
-      <textarea id="run-requirement" value={requirement} onChange={(event) => onRequirementChange(event.target.value)} rows={3} />
       <button className="button button-run" onClick={onRun} disabled={!requirement.trim()}><Play size={13} fill="currentColor" />运行工作流</button>
     </div>}
 
@@ -85,7 +81,7 @@ export function RunPanel({
 
     <div className="run-log-heading"><span>执行事件</span><span>{events.length} 条</span></div>
     {events.length === 0
-      ? <div className="empty-run"><SquareTerminal size={21} /><span>{runId ? '等待后端事件…' : '暂无运行记录'}</span>{!running && !runId && <button className="button button-run" onClick={onRun} disabled={!requirement.trim()}><Play size={13} fill="currentColor" />开始运行</button>}</div>
+      ? <div className="empty-run"><SquareTerminal size={21} /><span>{runId ? '等待后端事件…' : '暂无运行记录'}</span></div>
       : <div className="event-list">{events.map((event) => <div className={`run-event ${event.tone}`} key={event.id}>
         <span className="event-marker">{event.tone === 'success' ? <Check size={12} /> : event.tone === 'warning' ? <AlertCircle size={12} /> : <span />}</span>
         <div className="event-copy"><div><b>{event.title}</b><time>{event.time}</time></div><p>{event.detail}</p>
