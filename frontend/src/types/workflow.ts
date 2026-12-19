@@ -11,7 +11,6 @@ export type NodeData = {
   model_id?: string
   prompt?: string
   temperature?: number
-  input_mapping?: Record<string, string>
   max_retries?: number
   status?: NodeStatus
   [key: string]: unknown

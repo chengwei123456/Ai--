@@ -4,14 +4,10 @@ import { nodeMeta } from '../lib/workflow'
 import type { CanvasNode, NodeData, RunEvent } from '../types/workflow'
 import type { ApprovalRequest, ModelProvider, RunStatus, RunSummary } from '../lib/api'
 import { RunPanel } from './RunPanel'
-import { NodeInputMappingEditor, type MappingSource } from './NodeInputMappingEditor'
-import type { Edge } from '@xyflow/react'
 
 type NodeInspectorProps = {
   selected: CanvasNode | null
   modelProviders: ModelProvider[]
-  nodes: CanvasNode[]
-  edges: Edge[]
   activeTab: 'config' | 'runs'
   running: boolean
   runId: string | null
@@ -49,8 +45,6 @@ const PROJECT_AGENT_PROMPT = [
 export function NodeInspector({
   selected,
   modelProviders,
-  nodes,
-  edges,
   activeTab,
   running,
   runId,
@@ -81,27 +75,6 @@ export function NodeInspector({
     if (!selected) return
     onDeleteSelected()
   }
-
-  const mappingSources: MappingSource[] = selected ? (() => {
-    const incoming = new Map<string, string[]>()
-    for (const edge of edges) incoming.set(edge.target, [...(incoming.get(edge.target) ?? []), edge.source])
-    const ancestors = new Set<string>()
-    const pending = [...(incoming.get(selected.id) ?? [])]
-    while (pending.length > 0) {
-      const id = pending.pop()!
-      if (ancestors.has(id) || id === selected.id) continue
-      ancestors.add(id)
-      pending.push(...(incoming.get(id) ?? []))
-    }
-    return [
-      { value: '$run.requirement', label: '本次运行的需求' },
-      { value: '$run.project_files', label: '开始节点 · 项目文件上下文' },
-      ...nodes.filter((node) => ancestors.has(node.id)).map((node) => ({
-        value: `$nodes.${node.id}.output.data`,
-        label: `${node.data.title} · 输出数据`,
-      })),
-    ]
-  })() : []
 
   return <aside className="inspector">
     <div className="inspector-tabs">
@@ -143,23 +116,8 @@ export function NodeInspector({
           <div className="field-group"><label htmlFor="agent-prompt">系统提示词</label><textarea id="agent-prompt" className="field-input prompt-input" value={String(selected.data.prompt ?? '')} onChange={(event) => updateSelected({ prompt: event.target.value })} rows={5} /><small className="field-hint"><Sparkles size={12} />Agent 输出必须是 JSON 对象，供后续节点继续处理。</small></div>
           <button className="project-agent-preset" type="button" onClick={() => updateSelected({
             prompt: PROJECT_AGENT_PROMPT,
-            input_mapping: {
-              ...(selected.data.input_mapping && typeof selected.data.input_mapping === 'object' ? selected.data.input_mapping as Record<string, string> : {}),
-              requirement: '$run.requirement',
-              project_files: '$run.project_files',
-            },
           })}><FileCode2 size={13} />配置为项目代码 Agent</button>
-          <NodeInputMappingEditor
-            mapping={selected.data.input_mapping && typeof selected.data.input_mapping === 'object' ? selected.data.input_mapping as Record<string, string> : {}}
-            sources={mappingSources}
-            onChange={(input_mapping) => updateSelected({ input_mapping })}
-          />
         </>}
-        {selected.data.kind !== 'agent' && selected.data.kind !== 'start' && selected.data.kind !== 'end' && <NodeInputMappingEditor
-          mapping={selected.data.input_mapping && typeof selected.data.input_mapping === 'object' ? selected.data.input_mapping as Record<string, string> : {}}
-          sources={mappingSources}
-          onChange={(input_mapping) => updateSelected({ input_mapping })}
-        />}
         {selected.data.kind === 'condition' && <div className="field-group">
           <label>判断规则</label>
           <input className="field-input" aria-label="条件输入字段" value={String(selected.data.condition_field ?? 'value')} placeholder="条件输入名" onChange={(event) => updateSelected({ condition_field: event.target.value })} />
@@ -171,8 +129,8 @@ export function NodeInspector({
           }} />
         </div>}
         {selected.data.kind === 'retry' && <div className="field-group"><label>最大重试次数</label><div className="stepper"><button onClick={() => updateSelected({ max_retries: Math.max(0, Number(selected.data.max_retries ?? 2) - 1) })}>−</button><span>{selected.data.max_retries ?? 2}</span><button onClick={() => updateSelected({ max_retries: Math.min(5, Number(selected.data.max_retries ?? 2) + 1) })}>+</button></div><small className="field-hint">达到上限后转入人工处理</small></div>}
-        {selected.data.kind === 'browser_test' && <div className="field-group"><label>测试输入</label><small className="field-hint">通过输入映射提供 proposal 对象，执行结果会进入该节点的标准输出。</small></div>}
-        {selected.data.kind === 'project_apply' && <div className="field-group"><small className="field-hint">将 changes 映射到上游 Agent 输出的文件改动列表。每项格式为 {`{"path":"src/file.ts","content":"完整的新文件内容"}`}。运行时会自动写入开始节点授权的项目目录。</small></div>}
+        {selected.data.kind === 'browser_test' && <div className="field-group"><label>测试输入</label><small className="field-hint">自动读取上游 Agent 输出中的 proposal 对象。</small></div>}
+        {selected.data.kind === 'project_apply' && <div className="field-group"><small className="field-hint">自动读取上游 Agent 输出中的文件改动。选择项目目录后会直接写入该目录。</small></div>}
         {selected.data.kind === 'approval' && <div className="field-group"><label>审批策略</label><div className="select-wrap"><select className="field-input" defaultValue="required"><option value="required">必须人工确认</option><option value="optional">可跳过审批</option></select><ChevronDown size={14} /></div></div>}
         <div className="inspector-divider" />
         <div className="node-meta"><span>节点 ID</span><code>{selected.id.slice(0, 18)}</code></div>

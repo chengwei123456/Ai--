@@ -16,6 +16,59 @@ class AgentExecutionError(RuntimeError):
     """Provider 调用失败或模型返回内容不符合统一 JSON 输出约定。"""
 
 
+def _parse_model_response(
+    response: httpx.Response,
+) -> tuple[dict[str, Any], dict[str, Any], str]:
+    try:
+        body = response.json()
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise AgentExecutionError("模型服务返回的响应不是合法 JSON，请检查服务地址或服务商响应。") from exc
+
+    if not isinstance(body, dict):
+        raise AgentExecutionError("模型服务响应格式无效，预期 JSON 对象。")
+    try:
+        content = body["choices"][0]["message"]["content"]
+    except (KeyError, IndexError, TypeError) as exc:
+        raise AgentExecutionError("模型服务响应缺少 choices[0].message.content。") from exc
+    if not isinstance(content, str) or not content.strip():
+        raise AgentExecutionError("模型服务没有返回文本内容，请检查所选模型是否可用。")
+
+    value = content.strip()
+    lines = value.splitlines()
+    if (
+        len(lines) >= 3
+        and lines[0].strip().lower() in {"```", "```json"}
+        and lines[-1].strip() == "```"
+    ):
+        value = "\n".join(lines[1:-1]).strip()
+    try:
+        parsed = json.loads(value)
+    except json.JSONDecodeError:
+        parsed = _find_json_object(value)
+        if parsed is not None:
+            return body, parsed, "json_extracted"
+        return body, {"text": value}, "text"
+    if isinstance(parsed, dict):
+        return body, parsed, "json"
+    if isinstance(parsed, list):
+        return body, {"items": parsed}, "json_array"
+    return body, {"value": parsed}, "json_value"
+
+
+def _find_json_object(value: str) -> dict[str, Any] | None:
+    decoder = json.JSONDecoder()
+    for index, character in enumerate(value):
+        if character != "{":
+            continue
+        try:
+            parsed, _ = decoder.raw_decode(value, index)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(parsed, dict):
+            return parsed
+    return None
+
+
 class AgentProvider:
     """根据节点配置选择模拟模型或 OpenAI 兼容接口。"""
 
@@ -89,15 +142,12 @@ class AgentProvider:
                     json=payload,
                 )
                 response.raise_for_status()
-            body = response.json()
-            content = body["choices"][0]["message"]["content"]
-            parsed = json.loads(content)
-            if not isinstance(parsed, dict):
-                raise AgentExecutionError("模型必须返回 JSON 对象")
+            body, parsed, output_format = _parse_model_response(response)
             metadata = {
                 "provider": str(provider["name"]),
                 "provider_id": provider_id,
                 "model": model,
+                "output_format": output_format,
             }
             usage = body.get("usage")
             if isinstance(usage, dict):

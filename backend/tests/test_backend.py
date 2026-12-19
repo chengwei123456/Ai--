@@ -1,4 +1,4 @@
-"""Regression coverage for generic graph execution, data mapping, and run APIs."""
+"""Regression coverage for generic graph execution and run APIs."""
 
 import os
 import sqlite3
@@ -19,34 +19,22 @@ from app.security import decrypt_secret
 
 
 def sample_workflow() -> dict:
-    """A small, role-agnostic workflow with explicit agent-to-agent mappings."""
+    """A small generic workflow that passes complete upstream outputs."""
     return {
         "schema_version": 1,
         "nodes": [
             {"id": "start", "kind": "start", "position": {"x": 0, "y": 0}, "config": {}},
             {
                 "id": "planner", "kind": "agent", "position": {"x": 1, "y": 0},
-                "config": {"provider": "mock", "input_mapping": {"task": "$run.requirement"}},
+                "config": {"provider": "mock"},
             },
             {
                 "id": "builder", "kind": "agent", "position": {"x": 2, "y": 0},
-                "config": {
-                    "provider": "mock",
-                    "input_mapping": {
-                        "task": "$run.requirement",
-                        "plan": "$nodes.planner.output.data",
-                    },
-                },
+                "config": {"provider": "mock"},
             },
             {
                 "id": "reviewer", "kind": "agent", "position": {"x": 3, "y": 0},
-                "config": {
-                    "provider": "mock",
-                    "input_mapping": {
-                        "plan": "$nodes.planner.output.data",
-                        "result": "$nodes.builder.output.data",
-                    },
-                },
+                "config": {"provider": "mock"},
             },
             {"id": "end", "kind": "end", "position": {"x": 4, "y": 0}, "config": {}},
         ],
@@ -59,7 +47,7 @@ def sample_workflow() -> dict:
     }
 
 
-def test_graph_uses_connections_and_accepts_ancestor_input_mappings():
+def test_graph_uses_connections_to_pass_complete_upstream_outputs():
     raw = sample_workflow()
     raw["nodes"].reverse()
     workflow = Workflow.model_validate(raw)
@@ -71,13 +59,6 @@ def test_graph_rejects_missing_target_and_names_the_edge():
     raw = sample_workflow()
     raw["edges"][0]["target"] = "missing-node"
     with _raises_graph_error("e1"):
-        validate_graph(Workflow.model_validate(raw))
-
-
-def test_graph_rejects_mapping_from_a_non_ancestor():
-    raw = sample_workflow()
-    raw["nodes"][1]["config"]["input_mapping"] = {"future": "$nodes.reviewer.output.data"}
-    with _raises_graph_error("上游节点"):
         validate_graph(Workflow.model_validate(raw))
 
 
@@ -100,7 +81,7 @@ def test_graph_requires_saved_provider_and_model_for_openai_agent():
         validate_graph(Workflow.model_validate(raw))
 
 
-def test_project_apply_node_requires_a_changes_mapping():
+def test_project_apply_node_does_not_require_extra_configuration():
     raw = {
         "schema_version": 1,
         "nodes": [
@@ -113,8 +94,7 @@ def test_project_apply_node_requires_a_changes_mapping():
             {"id": "e2", "source": "apply", "port": "next", "target": "end"},
         ],
     }
-    with _raises_graph_error("changes"):
-        validate_graph(Workflow.model_validate(raw))
+    validate_graph(Workflow.model_validate(raw))
 
 
 def test_model_provider_key_is_encrypted_and_used_by_agent(monkeypatch):
@@ -211,7 +191,6 @@ def test_model_provider_key_is_encrypted_and_used_by_agent(monkeypatch):
                         "provider": "openai_compatible",
                         "model_provider_id": provider["id"],
                         "model_id": "model-a",
-                        "input_mapping": {"task": "$run.requirement"},
                     },
                 },
                 {"id": "end", "kind": "end", "position": {"x": 2, "y": 0}, "config": {}},
@@ -238,6 +217,73 @@ def test_model_provider_key_is_encrypted_and_used_by_agent(monkeypatch):
         deleted = client.delete(f"/api/model-providers/{provider['id']}")
         assert deleted.status_code == 204
         assert client.get("/api/model-providers").json()["items"] == []
+
+
+def test_model_response_parser_accepts_json_and_preserves_plain_text():
+    import json
+
+    from app.engine.agents import AgentExecutionError, _parse_model_response
+
+    class FakeResponse:
+        def __init__(self, body=None, error=None):
+            self.body = body
+            self.error = error
+
+        def json(self):
+            if self.error:
+                raise self.error
+            return self.body
+
+    malformed_provider_response = FakeResponse(error=json.JSONDecodeError("invalid", "<html>", 0))
+    with pytest.raises(AgentExecutionError, match="模型服务返回的响应不是合法 JSON"):
+        _parse_model_response(malformed_provider_response)
+
+    malformed_model_response = FakeResponse(
+        {"choices": [{"message": {"content": "not json"}}]}
+    )
+    _, parsed, output_format = _parse_model_response(malformed_model_response)
+    assert parsed == {"text": "not json"}
+    assert output_format == "text"
+
+    prose_with_json = FakeResponse(
+        {"choices": [{"message": {"content": '结果如下：\n```json\n{"answer":"ok"}\n```\n已完成。'}}]}
+    )
+    _, parsed, output_format = _parse_model_response(prose_with_json)
+    assert parsed == {"answer": "ok"}
+    assert output_format == "json_extracted"
+
+    missing_content = FakeResponse({"choices": []})
+    with pytest.raises(AgentExecutionError, match="缺少 choices"):
+        _parse_model_response(missing_content)
+
+    fenced_json = FakeResponse({"choices": [{"message": {"content": '```json\n{"answer":"ok"}\n```'}}]})
+    body, parsed, output_format = _parse_model_response(fenced_json)
+    assert body["choices"][0]["message"]["content"].startswith("```json")
+    assert parsed == {"answer": "ok"}
+    assert output_format == "json"
+
+    json_array = FakeResponse({"choices": [{"message": {"content": '[{"id":1}]'}}]})
+    _, parsed, output_format = _parse_model_response(json_array)
+    assert parsed == {"items": [{"id": 1}]}
+    assert output_format == "json_array"
+
+
+def test_project_writeback_accepts_filename_and_content_agent_output():
+    from app.run_manager import _project_changes_from_upstream
+
+    changes = _project_changes_from_upstream({
+        "builder": {
+            "data": {
+                "filename": "index.html",
+                "content": "<main>ready</main>",
+            },
+        },
+    })
+    assert changes == [{
+        "path": "index.html",
+        "content": "<main>ready</main>",
+        "encoding": "utf-8",
+    }]
 
 
 @pytest.mark.asyncio
@@ -349,15 +395,19 @@ def start_run(client: TestClient, workflow: dict | None = None) -> str:
     return response.json()["id"]
 
 
-def test_generic_agents_receive_mapped_outputs_and_use_uniform_envelopes():
+def test_generic_agents_receive_complete_upstream_outputs_and_uniform_envelopes():
     with TestClient(app) as client:
         run_id = start_run(client)
         run = wait_for_status(client, run_id, "completed")
         attempts = {item["node_id"]: item for item in run["node_runs"]}
 
-        assert attempts["planner"]["input"]["mapped"]["task"] == "Plan a research report"
-        assert attempts["builder"]["input"]["mapped"]["plan"] == attempts["planner"]["output"]["data"]
-        assert attempts["reviewer"]["input"]["mapped"]["result"] == attempts["builder"]["output"]["data"]
+        planner_inputs = attempts["planner"]["output"]["data"]["received"]
+        assert planner_inputs["requirement"] == "Plan a research report"
+        assert planner_inputs["upstream"]["start"] == attempts["planner"]["input"]["upstream"]["start"]
+        builder_inputs = attempts["builder"]["output"]["data"]["received"]
+        assert builder_inputs["upstream"]["planner"] == attempts["planner"]["output"]
+        reviewer_inputs = attempts["reviewer"]["output"]["data"]["received"]
+        assert reviewer_inputs["upstream"]["builder"] == attempts["builder"]["output"]
         for item in attempts.values():
             assert set(item["output"]) == {"data", "meta"}
             assert item["error"] is None
@@ -369,14 +419,14 @@ def test_generic_agents_receive_mapped_outputs_and_use_uniform_envelopes():
         assert "event: run.completed" in replay.text
 
 
-def test_project_context_is_available_as_a_start_input_mapping():
+def test_project_context_is_automatically_available_to_agents():
     workflow = {
         "schema_version": 1,
         "nodes": [
             {"id": "start", "kind": "start", "position": {"x": 0, "y": 0}, "config": {}},
             {
                 "id": "agent", "kind": "agent", "position": {"x": 1, "y": 0},
-                "config": {"provider": "mock", "input_mapping": {"files": "$run.project_files"}},
+                "config": {"provider": "mock"},
             },
             {"id": "end", "kind": "end", "position": {"x": 2, "y": 0}, "config": {}},
         ],
@@ -395,8 +445,46 @@ def test_project_context_is_available_as_a_start_input_mapping():
         assert response.status_code == 202, response.text
         run = wait_for_status(client, response.json()["id"], "completed")
         agent = next(item for item in run["node_runs"] if item["node_id"] == "agent")
-        assert agent["input"]["mapped"]["files"] == [project_file]
-        assert agent["output"]["data"]["received"]["files"] == [project_file]
+        assert agent["output"]["data"]["received"]["project_files"] == [project_file]
+        assert agent["output"]["data"]["received"]["upstream"]["start"] == agent["input"]["upstream"]["start"]
+
+
+def test_agents_automatically_receive_project_context_and_full_upstream_outputs():
+    workflow = {
+        "schema_version": 1,
+        "nodes": [
+            {"id": "start", "kind": "start", "position": {"x": 0, "y": 0}, "config": {}},
+            {"id": "first", "kind": "agent", "position": {"x": 1, "y": 0}, "config": {"provider": "mock"}},
+            {"id": "second", "kind": "agent", "position": {"x": 2, "y": 0}, "config": {"provider": "mock"}},
+            {"id": "end", "kind": "end", "position": {"x": 3, "y": 0}, "config": {}},
+        ],
+        "edges": [
+            {"id": "e1", "source": "start", "port": "next", "target": "first"},
+            {"id": "e2", "source": "first", "port": "next", "target": "second"},
+            {"id": "e3", "source": "second", "port": "next", "target": "end"},
+        ],
+    }
+    project_file = {"path": "src/app.py", "content": "print('hello')"}
+    requirement = "Update the greeting"
+    with TestClient(app) as client:
+        response = client.post("/api/runs", json={
+            "workflow": workflow,
+            "requirement": requirement,
+            "project_files": [project_file],
+        })
+        assert response.status_code == 202, response.text
+        run = wait_for_status(client, response.json()["id"], "completed")
+        attempts = {node["node_id"]: node for node in run["node_runs"]}
+
+    first_inputs = attempts["first"]["output"]["data"]["received"]
+    assert first_inputs["requirement"] == requirement
+    assert first_inputs["project_files"] == [project_file]
+    assert first_inputs["upstream"]["start"] == attempts["first"]["input"]["upstream"]["start"]
+
+    second_inputs = attempts["second"]["output"]["data"]["received"]
+    assert second_inputs["requirement"] == requirement
+    assert second_inputs["project_files"] == [project_file]
+    assert second_inputs["upstream"]["first"] == attempts["first"]["output"]
 
 
 def test_project_apply_shows_diffs_and_approval_applies_all_changes():
@@ -416,7 +504,7 @@ def test_project_apply_shows_diffs_and_approval_applies_all_changes():
             },
             {
                 "id": "apply", "kind": "project_apply", "position": {"x": 2, "y": 0},
-                "config": {"input_mapping": {"changes": "$nodes.builder.output.data.changes"}},
+                "config": {},
             },
             {"id": "end", "kind": "end", "position": {"x": 3, "y": 0}, "config": {}},
         ],
@@ -469,7 +557,7 @@ def test_workflow_project_files_and_changes_have_no_application_size_or_count_ca
             {"id": "start", "kind": "start", "position": {"x": 0, "y": 0}, "config": {}},
             {
                 "id": "agent", "kind": "agent", "position": {"x": 1, "y": 0},
-                "config": {"provider": "mock", "input_mapping": {"files": "$run.project_files"}},
+                "config": {"provider": "mock"},
             },
             {"id": "end", "kind": "end", "position": {"x": 2, "y": 0}, "config": {}},
         ],
@@ -491,7 +579,7 @@ def test_workflow_project_files_and_changes_have_no_application_size_or_count_ca
         assert response.status_code == 202, response.text
         run = wait_for_status(client, response.json()["id"], "completed")
         agent = next(item for item in run["node_runs"] if item["node_id"] == "agent")
-        received = agent["input"]["mapped"]["files"]
+        received = agent["output"]["data"]["received"]["project_files"]
         assert len(received) == 51
         assert received[0]["content"] == project_files[0]["content"]
 
@@ -555,7 +643,7 @@ def test_workflow_project_context_accepts_hidden_dependency_secret_and_binary_pa
     assert changes[0]["path"] == ".git/config"
 
 
-def test_condition_routes_using_a_mapped_json_value():
+def test_condition_routes_using_a_field_from_upstream_output():
     workflow = {
         "schema_version": 1,
         "nodes": [
@@ -567,7 +655,6 @@ def test_condition_routes_using_a_mapped_json_value():
             {
                 "id": "condition", "kind": "condition", "position": {"x": 2, "y": 0},
                 "config": {
-                    "input_mapping": {"approved": "$nodes.agent.output.data.approved"},
                     "condition_field": "approved", "condition_operator": "equals", "condition_value": True,
                 },
             },
@@ -588,21 +675,6 @@ def test_condition_routes_using_a_mapped_json_value():
         assert records["condition"]["output"]["data"]["passed"] is True
         assert records["accepted"]["status"] == "completed"
         assert "rejected" not in records
-
-
-def test_mapping_runtime_error_is_saved_on_the_node_with_standard_shape():
-    workflow = sample_workflow()
-    workflow["nodes"][2]["config"]["input_mapping"]["plan"] = "$nodes.planner.output.data.missing"
-    with TestClient(app) as client:
-        run_id = start_run(client, workflow)
-        run = wait_for_status(client, run_id, "failed")
-        builder = next(item for item in run["node_runs"] if item["node_id"] == "builder")
-        assert builder["status"] == "failed"
-        assert set(builder["input"]) == {"run", "node", "upstream", "mapped"}
-        assert builder["error"]["code"] == "AgentExecutionError"
-        assert "输入映射路径不存在" in builder["error"]["message"]
-        replay = client.get(f"/api/runs/{run_id}/events")
-        assert "event: node.failed" in replay.text
 
 
 def test_cancelled_approval_cannot_be_resumed_or_changed_back_to_success():

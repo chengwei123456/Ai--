@@ -11,7 +11,7 @@ import { WorkflowCanvas } from './components/WorkflowCanvas'
 import { WorkflowManager } from './components/WorkflowManager'
 import { ModelProviderManager } from './components/ModelProviderManager'
 import { cancelRun, checkApiHealth, createRun, decideRun, getRun, listModelProviders, listRuns, saveWorkflow, subscribeToRun, validateWorkflow, type ApprovalRequest, type ModelProvider, type RunStatus, type RunStreamEvent, type RunSummary, type SavedWorkflow } from './lib/api'
-import { DRAFT_KEY, initialWorkflow, loadWorkflow, makeEdge, makeNode, nodeMeta, parseWorkflow, serializeWorkflow, validateWorkflowData } from './lib/workflow'
+import { addProjectWritebackBeforeEnds, DRAFT_KEY, initialWorkflow, loadWorkflow, makeEdge, makeNode, nodeMeta, parseWorkflow, serializeWorkflow, validateWorkflowData } from './lib/workflow'
 import { applyProjectChanges, chooseProjectDirectory as pickProjectDirectory, readProjectFiles, type ProjectDirectoryHandle, type ProjectFileChange } from './lib/projectFiles'
 import type { CanvasNode, NodeData, NodeKind, RunEvent } from './types/workflow'
 
@@ -32,9 +32,18 @@ function eventTone(type: string): RunEvent['tone'] {
 }
 
 function matchesProjectChanges(nodeInput: Record<string, unknown>, changes: ProjectFileChange[]) {
-  const mapped = nodeInput.mapped
-  if (typeof mapped !== 'object' || mapped === null || !Array.isArray((mapped as Record<string, unknown>).changes)) return false
-  const source = (mapped as Record<string, unknown>).changes as unknown[]
+  const upstream = nodeInput.upstream
+  if (typeof upstream !== 'object' || upstream === null) return false
+  const source = Object.values(upstream as Record<string, unknown>).flatMap((output) => {
+    if (typeof output !== 'object' || output === null) return []
+    const data = (output as Record<string, unknown>).data
+    if (typeof data !== 'object' || data === null) return []
+    const record = data as Record<string, unknown>
+    if (Array.isArray(record.changes)) return record.changes
+    return typeof record.filename === 'string' && typeof record.content === 'string'
+      ? [{ path: record.filename, content: record.content, encoding: record.encoding }]
+      : []
+  })
   return source.length === changes.length && source.every((item, index) => {
     if (typeof item !== 'object' || item === null) return false
     const record = item as Record<string, unknown>
@@ -114,12 +123,19 @@ export default function App() {
       projectDirectoryRef.current = directory
       setProjectDirectory(directory)
       setProjectDirectoryName(directory.name)
-      notify('已授权项目目录完整读写权限')
+      const result = addProjectWritebackBeforeEnds({ nodes, edges })
+      if (result.inserted) {
+        setNodes(result.graph.nodes)
+        setEdges(result.graph.edges)
+        notify('已授权项目目录读写权限，并在流程末尾添加了文件写回节点')
+      } else {
+        notify('已授权项目目录完整读写权限')
+      }
     } catch (error) {
       if (error instanceof DOMException && error.name === 'AbortError') return
       notify(error instanceof Error ? error.message : '读取项目目录失败')
     }
-  }, [notify])
+  }, [edges, nodes, notify, setEdges, setNodes])
 
   const refreshRuns = useCallback(async () => {
     try {
@@ -235,7 +251,15 @@ export default function App() {
         setActiveEdgeId(null)
         if (mappedStatus === 'failed') setNodes((current) => current.map((node) => node.data.status === 'running' ? { ...node, data: { ...node.data, status: 'failed' } } : node))
         title = mappedStatus === 'completed' ? '运行完成' : mappedStatus === 'cancelled' ? '运行已取消' : mappedStatus === 'rejected' ? '审批已驳回' : mappedStatus === 'manual' ? '需要人工处理' : mappedStatus === 'interrupted' ? '运行已中断' : '运行失败'
-        detail = String(payload.reason ?? payload.error ?? (mappedStatus === 'completed' ? '工作流已到达交付节点。' : '后端已结束本次运行。'))
+        const runError = typeof payload.error === 'object' && payload.error !== null
+          ? payload.error as Record<string, unknown>
+          : null
+        const errorMessage = typeof runError?.message === 'string'
+          ? runError.message
+          : typeof payload.error === 'string' ? payload.error : null
+        detail = typeof payload.reason === 'string'
+          ? payload.reason
+          : errorMessage ?? (mappedStatus === 'completed' ? '工作流已到达交付节点。' : '后端已结束本次运行。')
         window.setTimeout(() => { void refreshRuns() }, 0)
       } else {
         title = '工作流事件'
@@ -445,7 +469,12 @@ export default function App() {
 
   const startRun = useCallback(async () => {
     if (running) return
-    const draft = serializeWorkflow(nodes, edges)
+    const prepared = projectDirectory ? addProjectWritebackBeforeEnds({ nodes, edges }) : { graph: { nodes, edges }, inserted: false }
+    if (prepared.inserted) {
+      setNodes(prepared.graph.nodes)
+      setEdges(prepared.graph.edges)
+    }
+    const draft = serializeWorkflow(prepared.graph.nodes, prepared.graph.edges)
     const errors = validateWorkflowData(draft)
     if (errors.length) { notify(errors[0]); return }
     if (!requirement.trim()) { notify('请填写本次需求'); return }
@@ -462,6 +491,19 @@ export default function App() {
       if (!projectDirectory && nodes.some((node) => node.data.kind === 'project_apply')) {
         throw new Error('工作流包含项目文件写回节点，请先在开始节点选择项目文件夹')
       }
+      const writebackNodes = draft.nodes.filter((node) => node.kind === 'project_apply' && node.config.auto_added === true)
+      for (const writeback of writebackNodes) {
+        for (const edge of draft.edges.filter((item) => item.target === writeback.id)) {
+          const source = draft.nodes.find((node) => node.id === edge.source && node.kind === 'agent')
+          if (!source) continue
+          const prompt = typeof source.config.prompt === 'string' ? source.config.prompt.trim() : ''
+          source.config.prompt = [
+            prompt,
+            '本次运行已授权读写用户选择的项目目录。请根据任务和 project_files 直接完成实现，并返回所有需新建或修改文件的完整内容。',
+            '输出 JSON 对象，格式为 {"changes":[{"path":"index.html","content":"完整文件内容","encoding":"utf-8"}]}。path 必须是项目目录内的相对路径。不要只返回 filename/content/status，不要声称缺少文件系统工具，也不要省略完整文件内容。',
+          ].filter(Boolean).join('\n\n')
+        }
+      }
       const projectContext = projectDirectory
         ? await readProjectFiles(projectDirectory)
         : []
@@ -475,7 +517,7 @@ export default function App() {
       setApiStatus('offline')
       notify(error instanceof Error ? error.message : '无法启动后端运行')
     }
-  }, [edges, nodes, notify, openRun, projectDirectory, refreshRuns, requirement, running, setNodes, workflowName])
+  }, [edges, nodes, notify, openRun, projectDirectory, refreshRuns, requirement, running, setEdges, setNodes, workflowName])
 
   const stopRun = useCallback(async () => {
     if (!runId) return
@@ -570,8 +612,6 @@ export default function App() {
       <NodeInspector
         selected={selected}
         modelProviders={modelProviders}
-        nodes={nodes}
-        edges={edges}
         activeTab={activeTab}
         running={running}
         runId={runId}

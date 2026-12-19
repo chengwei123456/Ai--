@@ -168,15 +168,6 @@
 .prompt-input { min-height: 88px; resize: vertical; line-height: 1.55; }
 .field-hint { display: flex; align-items: flex-start; gap: 5px; color: #9ba39d; font-size: 8px; line-height: 1.45; }
 .field-hint svg { flex: 0 0 auto; color: #77a283; }
-.mapping-editor { gap: 8px; }
-.mapping-count { color: #89948b; font-family: var(--mono); font-size: 8px; }
-.mapping-row { display: grid; grid-template-columns: minmax(74px, .75fr) minmax(0, 1.5fr) 27px; gap: 5px; align-items: center; }
-.mapping-row .field-input { min-width: 0; height: 30px; min-height: 30px; padding: 5px 7px; font-family: var(--mono); font-size: 8px; }
-.mapping-name { font-family: inherit !important; }
-.mapping-remove { width: 27px; height: 27px; color: #9a8179; }
-.mapping-remove:hover { color: #b6543d; background: #fff1ec; }
-.mapping-add { min-height: 28px; display: flex; align-items: center; gap: 5px; padding: 0 7px; border: 1px dashed #d8e2d9; border-radius: 3px; color: #5d8266; background: #fafcfa; font-size: 9px; cursor: pointer; }
-.mapping-add:hover { border-color: #a8c3ac; background: #f2f8f2; }
 .input-source { min-height: 33px; display: flex; align-items: center; gap: 7px; padding: 0 8px; border: 1px solid #e8ece7; border-radius: 4px; color: #718078; background: #fbfcfb; font-size: 9px; }
 .input-source > svg { color: #81a18a; }.source-count { margin-left: auto; color: #919b93; font-family: var(--mono); font-size: 8px; }
 .stepper { width: fit-content; height: 30px; display: flex; align-items: center; border: 1px solid #e3e8e2; border-radius: 4px; overflow: hidden; }

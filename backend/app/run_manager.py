@@ -281,7 +281,7 @@ class RunManager:
             try:
                 node_input = self._node_input(workflow, node, attempt, context)
             except Exception:
-                incoming_ids = {edge.source for edge in workflow.edges if edge.target == node.id}
+                incoming_ids = [edge.source for edge in workflow.edges if edge.target == node.id]
                 await self._set_current_node(
                     run_id,
                     node.id,
@@ -295,7 +295,6 @@ class RunManager:
                             for source_id in incoming_ids
                             if source_id in context["nodes"]
                         },
-                        "mapped": {},
                     },
                 )
                 raise
@@ -310,8 +309,9 @@ class RunManager:
                 data: dict[str, Any] = {"requirement": requirement}
                 metadata: dict[str, Any] = {"executor": "start"}
             elif node.kind == "agent":
-                agent_inputs = node_input["mapped"] or {
+                agent_inputs = {
                     "requirement": requirement,
+                    "project_files": context["run"].get("project_files", []),
                     "upstream": node_input["upstream"],
                 }
                 data, metadata = await self.agent_provider.run(
@@ -321,7 +321,8 @@ class RunManager:
             elif node.kind in {"approval", "project_apply"}:
                 approval_spec = node_input
                 if node.kind == "project_apply":
-                    changes = self._project_changes(node_input["mapped"].get("changes"), context["run"])
+                    changes = _project_changes_from_upstream(node_input["upstream"])
+                    changes = self._project_changes(changes, context["run"])
                     approval_spec = {
                         "summary": f"确认写回全部 {len(changes)} 个项目文件改动",
                         "project_changes": changes,
@@ -344,16 +345,42 @@ class RunManager:
                 if node.kind == "project_apply":
                     data["applied_paths"] = [change["path"] for change in approval_spec["project_changes"]]
             elif node.kind == "browser_test":
-                proposal = node_input["mapped"].get("proposal")
+                upstream_values = _upstream_data(node_input["upstream"])
+                proposal = next(
+                    (
+                        source_data["proposal"]
+                        for source_data in upstream_values
+                        if isinstance(source_data, dict) and isinstance(source_data.get("proposal"), dict)
+                    ),
+                    None,
+                )
+                if proposal is None:
+                    proposal = next(
+                        (
+                            source_data
+                            for source_data in upstream_values
+                            if isinstance(source_data, dict)
+                            and {"duration_ms", "restart_on_click", "max_visible"}.intersection(source_data)
+                        ),
+                        None,
+                    )
                 if not isinstance(proposal, dict):
-                    raise AgentExecutionError("浏览器测试节点需要在输入映射中提供 proposal 对象")
+                    raise AgentExecutionError("浏览器测试节点需要上游 Agent 输出 proposal 对象")
                 data = await run_browser_suite(proposal, run_id, attempt)
                 metadata = {"executor": "playwright"}
             elif node.kind == "condition":
                 field = str(node.config.get("condition_field", "value"))
-                if field not in node_input["mapped"]:
-                    raise AgentExecutionError(f"判断节点缺少映射输入：{field}")
-                actual = node_input["mapped"][field]
+                missing = object()
+                actual = next(
+                    (
+                        source_data[field]
+                        for source_data in _upstream_data(node_input["upstream"])
+                        if isinstance(source_data, dict) and field in source_data
+                    ),
+                    missing,
+                )
+                if actual is missing:
+                    raise AgentExecutionError(f"上游 Agent 输出中缺少判断字段：{field}")
                 expected = node.config.get("condition_value", True)
                 operator = str(node.config.get("condition_operator", "equals"))
                 passed = _compare(actual, operator, expected)
@@ -377,7 +404,12 @@ class RunManager:
                 data = {"retry_limit": maximum, "retries_used": retry_counts[node.id], "exhausted": False}
                 metadata = {"executor": "retry"}
             elif node.kind == "end":
-                data = {"delivered": True, "inputs": node_input["mapped"]}
+                data = {
+                    "delivered": True,
+                    "requirement": requirement,
+                    "project_files": context["run"].get("project_files", []),
+                    "upstream": node_input["upstream"],
+                }
                 metadata = {"executor": "end"}
             else:
                 raise AgentExecutionError(f"暂不支持的节点类型：{node.kind}")
@@ -505,22 +537,17 @@ class RunManager:
             return run.status if run else None
 
     def _node_input(self, workflow: Workflow, node: Any, attempt: int, context: dict[str, Any]) -> dict[str, Any]:
-        """为所有节点构造相同的可追踪输入封套，并解析用户配置的映射路径。"""
-        incoming_ids = {edge.source for edge in workflow.edges if edge.target == node.id}
+        """为节点保留任务上下文和所有直接上游输出。"""
+        incoming_ids = [edge.source for edge in workflow.edges if edge.target == node.id]
         upstream = {
             source_id: context["nodes"][source_id]["output"]
             for source_id in incoming_ids
             if source_id in context["nodes"]
         }
-        mapped = {
-            key: _resolve_path(source, context)
-            for key, source in node.config.get("input_mapping", {}).items()
-        }
         return {
             "run": context["run"],
             "node": {"id": node.id, "kind": node.kind, "attempt": attempt},
             "upstream": upstream,
-            "mapped": mapped,
         }
 
     @staticmethod
@@ -595,18 +622,25 @@ class RunManager:
         await self.emit(run_id, "node.failed", {"node_id": node_id, "error": error})
 
 
-def _resolve_path(path: str, context: dict[str, Any]) -> Any:
-    """解析 $run.requirement 或 $nodes.<节点ID>.output.data 形式的映射路径。"""
-    parts = path.removeprefix("$").split(".")
-    current: Any = context
-    for part in parts:
-        if isinstance(current, dict) and part in current:
-            current = current[part]
-        elif isinstance(current, list) and part.isdigit() and int(part) < len(current):
-            current = current[int(part)]
-        else:
-            raise AgentExecutionError(f"输入映射路径不存在：{path}")
-    return current
+def _upstream_data(upstream: dict[str, Any]) -> list[Any]:
+    return [output.get("data") for output in upstream.values() if isinstance(output, dict) and "data" in output]
+
+
+def _project_changes_from_upstream(upstream: dict[str, Any]) -> list[Any]:
+    changes: list[Any] = []
+    for source_data in _upstream_data(upstream):
+        if not isinstance(source_data, dict):
+            continue
+        proposed = source_data.get("changes")
+        if isinstance(proposed, list) and proposed:
+            changes.extend(proposed)
+        elif isinstance(source_data.get("filename"), str) and isinstance(source_data.get("content"), str):
+            changes.append({
+                "path": source_data["filename"],
+                "content": source_data["content"],
+                "encoding": source_data.get("encoding", "utf-8"),
+            })
+    return changes
 
 
 def _compare(actual: Any, operator: str, expected: Any) -> bool:

@@ -28,10 +28,10 @@ export type NodeMeta = {
 
 export const nodeMeta: Record<NodeKind, NodeMeta> = {
   start: { label: '开始', category: '流程', description: '定义本次研发任务的输入。', icon: Play, tone: 'mint', subtitle: '任务入口' },
-  agent: { label: 'AI Agent', category: 'AI 节点', description: '配置模型、提示词，并将上游节点输出映射为本节点输入。', icon: Bot, tone: 'blue', subtitle: '模型节点' },
+  agent: { label: 'AI Agent', category: 'AI 节点', description: '配置模型和提示词，自动接收任务内容与上游节点的完整输出。', icon: Bot, tone: 'blue', subtitle: '模型节点' },
   approval: { label: '人工审批', category: '流程', description: '暂停流程，等待人工确认后继续。', icon: ShieldCheck, tone: 'amber', subtitle: '等待确认' },
-  browser_test: { label: '浏览器测试', category: '工具节点', description: '使用映射输入驱动内置 Playwright 回归测试。', icon: FlaskConical, tone: 'coral', subtitle: 'Playwright' },
-  project_apply: { label: '项目文件写回', category: '项目节点', description: '确认后将上游 Agent 提出的文件改动写入已授权目录。', icon: FileCheck2, tone: 'green', subtitle: '确认后写回全部改动' },
+  browser_test: { label: '浏览器测试', category: '工具节点', description: '使用上游 Agent 输出驱动内置 Playwright 回归测试。', icon: FlaskConical, tone: 'coral', subtitle: 'Playwright' },
+  project_apply: { label: '项目文件写回', category: '项目节点', description: '将上游 Agent 提出的文件改动写入已授权目录。', icon: FileCheck2, tone: 'green', subtitle: '写回项目文件' },
   condition: { label: '结果判断', category: '流程', description: '根据测试结果从通过或失败出口继续。', icon: GitBranch, tone: 'violet', subtitle: '通过 / 失败' },
   retry: { label: '有限重试', category: '流程', description: '控制失败后的返工轮数，避免无限循环。', icon: RotateCcw, tone: 'slate', subtitle: '最多 2 轮' },
   end: { label: '交付', category: '流程', description: '流程完成后的交付出口。', icon: CheckCircle2, tone: 'green', subtitle: '完成' },
@@ -50,8 +50,7 @@ export function makeNode(id: string, kind: NodeKind, x: number, y: number, extra
       title: item.label,
       subtitle: item.subtitle,
       status: 'idle',
-      ...(kind === 'agent' ? { provider: 'mock', model_provider_id: '', model_id: '', temperature: 0.2, prompt: '根据输入完成任务，并以 JSON 格式返回结果。', input_mapping: {} } : {}),
-      ...(kind === 'project_apply' ? { input_mapping: { changes: '' } } : {}),
+      ...(kind === 'agent' ? { provider: 'mock', model_provider_id: '', model_id: '', temperature: 0.2, prompt: '根据输入完成任务，并以 JSON 格式返回结果。' } : {}),
       ...(kind === 'retry' ? { max_retries: 2 } : {}),
       ...extra,
     },
@@ -75,26 +74,44 @@ export function makeEdge(id: string, source: string, target: string, port = 'nex
   }
 }
 
+export function addProjectWritebackBeforeEnds(graph: WorkflowGraph) {
+  const nodes = [...graph.nodes]
+  let edges = [...graph.edges]
+  let inserted = false
+
+  for (const end of nodes.filter((node) => node.data.kind === 'end')) {
+    const incoming = edges.filter((edge) => edge.target === end.id)
+    if (!incoming.length || incoming.some((edge) => nodes.find((node) => node.id === edge.source)?.data.kind === 'project_apply')) continue
+
+    const applyId = `project-apply-${crypto.randomUUID()}`
+    const offset = { x: end.position.x, y: end.position.y }
+    nodes.push(makeNode(applyId, 'project_apply', offset.x, offset.y, {
+      title: '写回项目文件',
+      subtitle: '选择目录后自动写入',
+      auto_added: true,
+    }))
+    edges = edges.map((edge) => edge.target === end.id ? { ...edge, target: applyId } : edge)
+    edges.push(makeEdge(`project-apply-edge-${crypto.randomUUID()}`, applyId, end.id))
+    end.position = { ...end.position, x: end.position.x + 280 }
+    inserted = true
+  }
+
+  return { graph: { nodes, edges }, inserted }
+}
+
 export function initialWorkflow(): WorkflowGraph {
   const nodes = [
     makeNode('start', 'start', 70, 300),
     makeNode('planner', 'agent', 330, 300, {
       title: '规划 Agent', subtitle: '拆解目标并形成方案',
-      input_mapping: { task: '$run.requirement' },
       prompt: '分析任务目标，拆解关键步骤与风险，以 JSON 对象返回清晰的执行方案。',
     }),
     makeNode('builder', 'agent', 610, 300, {
       title: '执行 Agent', subtitle: '基于方案产出结果',
-      input_mapping: { task: '$run.requirement', plan: '$nodes.planner.output.data' },
       prompt: '根据任务和规划执行工作，并以 JSON 对象返回可供后续 Agent 使用的结果。',
     }),
     makeNode('reviewer', 'agent', 890, 300, {
       title: '评审 Agent', subtitle: '检查结果并给出结论',
-      input_mapping: {
-        task: '$run.requirement',
-        plan: '$nodes.planner.output.data',
-        result: '$nodes.builder.output.data',
-      },
       prompt: '评审输入结果的完整性和风险，以 JSON 对象返回结论与改进建议。',
     }),
     makeNode('end', 'end', 1170, 300),
@@ -189,26 +206,6 @@ export function validateWorkflowData(value: unknown): string[] {
     if (node.data.kind === 'condition') {
       const ports = new Set(graph.edges.filter((edge) => edge.source === node.id).map((edge) => edge.sourceHandle))
       if (!ports.has('true') || !ports.has('false')) errors.push(`判断节点「${node.data.title}」需要通过和失败两个出口`)
-    }
-    const mapping = node.data.input_mapping
-    if (node.data.kind === 'project_apply' && (!isRecord(mapping) || !Object.hasOwn(mapping, 'changes'))) errors.push(`项目文件写回节点「${node.data.title}」需要配置 changes 输入映射`)
-    if (mapping !== undefined) {
-      if (!isRecord(mapping)) errors.push(`节点「${node.data.title}」的输入映射必须是对象`)
-      else {
-        const ancestors = traverseMany(new Set(incoming.get(node.id) ?? []), incoming)
-        for (const [inputName, source] of Object.entries(mapping)) {
-          if (!inputName.trim() || typeof source !== 'string') {
-            errors.push(`节点「${node.data.title}」的输入映射格式无效`)
-            continue
-          }
-          const parts = (source.startsWith('$') ? source.slice(1) : source).split('.')
-          const runSource = parts.length === 2 && parts[0] === 'run' && ['id', 'requirement', 'project_files'].includes(parts[1])
-          const nodeSource = parts.length >= 4 && parts[0] === 'nodes' && ['input', 'output'].includes(parts[2])
-          if (runSource) continue
-          if (!nodeSource || !nodesById.has(parts[1])) errors.push(`节点「${node.data.title}」的来源路径无效：${source}`)
-          else if (!ancestors.has(parts[1])) errors.push(`节点「${node.data.title}」只能读取上游节点的输出`)
-        }
-      }
     }
     if (node.data.kind !== 'end' && !outgoing.has(node.id)) errors.push(`节点「${node.data.title}」没有后续出口`)
   }
