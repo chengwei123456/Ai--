@@ -10,7 +10,8 @@ import { NodePalette } from './components/NodePalette'
 import { WorkflowCanvas } from './components/WorkflowCanvas'
 import { WorkflowManager } from './components/WorkflowManager'
 import { ModelProviderManager } from './components/ModelProviderManager'
-import { cancelRun, checkApiHealth, createRun, decideRun, getRun, listModelProviders, listRuns, saveWorkflow, subscribeToRun, validateWorkflow, type ApprovalRequest, type ModelProvider, type RunStatus, type RunStreamEvent, type RunSummary, type SavedWorkflow } from './lib/api'
+import OutputModal from './components/OutputModal'
+import { cancelRun, checkApiHealth, createRun, decideRun, getRun, listModelProviders, listRuns, saveWorkflow, subscribeToRun, validateWorkflow, type ApprovalRequest, type ModelProvider, type NodeRun, type RunStatus, type RunStreamEvent, type RunSummary, type SavedWorkflow } from './lib/api'
 import { addProjectWritebackBeforeEnds, DRAFT_KEY, initialWorkflow, loadWorkflow, makeEdge, makeNode, nodeMeta, parseWorkflow, serializeWorkflow, validateWorkflowData } from './lib/workflow'
 import { applyProjectChanges, chooseProjectDirectory as pickProjectDirectory, readProjectFiles, type ProjectDirectoryHandle, type ProjectFileChange } from './lib/projectFiles'
 import type { CanvasNode, NodeData, NodeKind, RunEvent } from './types/workflow'
@@ -23,6 +24,27 @@ const ACTIVE_RUN_STATUSES = new Set<RunStatus>(['queued', 'running', 'waiting_ap
 
 function isActiveRun(status: RunStatus) {
   return ACTIVE_RUN_STATUSES.has(status)
+}
+
+type NodeOutputSnapshot = {
+  status: string
+  input?: unknown
+  output?: unknown
+  error?: unknown
+  attempt?: number
+}
+
+function snapshotsFromNodeRuns(nodeRuns: NodeRun[]) {
+  return nodeRuns.reduce<Record<string, NodeOutputSnapshot>>((snapshots, nodeRun) => {
+    snapshots[nodeRun.node_id] = {
+      status: nodeRun.status,
+      input: nodeRun.input,
+      output: nodeRun.output ?? undefined,
+      error: nodeRun.error ?? undefined,
+      attempt: nodeRun.attempt,
+    }
+    return snapshots
+  }, {})
 }
 
 function eventTone(type: string): RunEvent['tone'] {
@@ -70,6 +92,8 @@ export default function App() {
   const [runs, setRuns] = useState<RunSummary[]>([])
   const [runId, setRunId] = useState<string | null>(null)
   const [runStatus, setRunStatus] = useState<RunStatus | null>(null)
+  const [nodeOutputSnapshots, setNodeOutputSnapshots] = useState<Record<string, NodeOutputSnapshot>>({})
+  const [outputNodeId, setOutputNodeId] = useState<string | null>(null)
   const [elapsedSeconds, setElapsedSeconds] = useState(0)
   const [requirement, setRequirement] = useState(DEFAULT_REQUIREMENT)
   const [approval, setApproval] = useState<ApprovalRequest | null>(null)
@@ -156,6 +180,40 @@ export default function App() {
     const nodeId = typeof payload.node_id === 'string' ? payload.node_id : null
     const currentNode = nodesRef.current.find((node) => node.id === nodeId)
     const nodeTitle = currentNode?.data.title ?? (typeof payload.kind === 'string' && payload.kind in nodeMeta ? nodeMeta[payload.kind as NodeKind].label : '工作流节点')
+    if (nodeId && type === 'node.started') {
+      setNodeOutputSnapshots((current) => ({
+        ...current,
+        [nodeId]: {
+          ...current[nodeId],
+          status: 'running',
+          input: payload.input,
+          output: undefined,
+          error: undefined,
+          attempt: typeof payload.attempt === 'number' ? payload.attempt : current[nodeId]?.attempt,
+        },
+      }))
+    } else if (nodeId && type === 'node.completed') {
+      setNodeOutputSnapshots((current) => ({
+        ...current,
+        [nodeId]: {
+          ...current[nodeId],
+          status: payload.status === 'rejected' ? 'rejected' : 'success',
+          output: payload.output,
+          error: undefined,
+          attempt: typeof payload.attempt === 'number' ? payload.attempt : current[nodeId]?.attempt,
+        },
+      }))
+    } else if (nodeId && type === 'node.failed') {
+      setNodeOutputSnapshots((current) => ({
+        ...current,
+        [nodeId]: {
+          ...current[nodeId],
+          status: 'failed',
+          error: payload.error,
+          attempt: typeof payload.attempt === 'number' ? payload.attempt : current[nodeId]?.attempt,
+        },
+      }))
+    }
     let title = type
     let detail = ''
 
@@ -300,6 +358,7 @@ export default function App() {
     setRunStatus(knownRun?.status ?? 'queued')
     setElapsedSeconds(0)
     setEvents([])
+    setNodeOutputSnapshots({})
     setApproval(null)
     setActiveEdgeId(null)
     setNodes((current) => current.map((node) => ({ ...node, data: { ...node.data, status: 'idle' } })))
@@ -307,6 +366,7 @@ export default function App() {
       const detail = await getRun(id)
       if (generation !== streamGeneration.current) return
       setRunStatus(detail.status)
+      setNodeOutputSnapshots(snapshotsFromNodeRuns(detail.node_runs))
       const startedAt = Date.parse(detail.created_at)
       const endedAt = isActiveRun(detail.status) ? Date.now() : Date.parse(detail.updated_at)
       setElapsedSeconds(Math.max(0, Math.floor((endedAt - startedAt) / 1000)))
@@ -494,6 +554,7 @@ export default function App() {
     setRunId(null)
     setElapsedSeconds(0)
     setEvents([])
+    setNodeOutputSnapshots({})
     setApproval(null)
     setActiveEdgeId(null)
     setNodes((current) => current.map((node) => ({ ...node, data: { ...node.data, status: 'idle' } })))
@@ -574,6 +635,12 @@ export default function App() {
     setSelectedId('')
   }, [selected, setEdges, setNodes])
 
+  const openNodeOutput = useCallback((nodeId: string) => {
+    setOutputNodeId(nodeId)
+  }, [])
+  const outputNode = outputNodeId ? nodes.find((node) => node.id === outputNodeId) : null
+  const outputSnapshot = outputNodeId ? nodeOutputSnapshots[outputNodeId] : undefined
+
   return <main className="app-shell">
     <HeaderBar
       workflowName={workflowName}
@@ -608,6 +675,7 @@ export default function App() {
         setEdges={setEdges}
         onConnect={connect}
         onSelectNode={(nodeId) => { setSelectedId(nodeId); setActiveTab('config') }}
+        onOpenNodeOutput={openNodeOutput}
         onClearSelection={() => setSelectedId('')}
         onCreateNode={(kind) => createNode(kind)}
         onDropNode={(kind, point) => createNode(kind, point)}
@@ -659,6 +727,15 @@ export default function App() {
       open={showModelManager}
       onClose={closeModelManager}
       onChanged={() => { void refreshModelProviders() }}
+    />
+    <OutputModal
+      open={outputNodeId !== null}
+      nodeTitle={outputNode?.data.title ?? '节点输出'}
+      status={outputSnapshot?.status}
+      input={outputSnapshot?.input}
+      output={outputSnapshot?.output}
+      error={outputSnapshot?.error}
+      onClose={() => setOutputNodeId(null)}
     />
     <AnimatePresence>{toast && <motion.div className="toast" initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: 8 }}><CheckCircle2 size={15} />{toast}</motion.div>}</AnimatePresence>
   </main>

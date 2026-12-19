@@ -13,6 +13,7 @@ export type NodeData = {
   temperature?: number
   max_retries?: number
   status?: NodeStatus
+  onOpenOutput?: (nodeId: string) => void
   [key: string]: unknown
 }
 

@@ -30,6 +30,7 @@ type WorkflowCanvasProps = {
   setEdges: Dispatch<SetStateAction<Edge[]>>
   onConnect: (connection: Connection) => void
   onSelectNode: (nodeId: string) => void
+  onOpenNodeOutput?: (nodeId: string) => void
   onClearSelection: () => void
   onCreateNode: (kind: NodeKind) => void
   onDropNode: (kind: NodeKind, point: { x: number; y: number }) => void
@@ -52,6 +53,7 @@ export function WorkflowCanvas({
   setEdges,
   onConnect,
   onSelectNode,
+  onOpenNodeOutput,
   onClearSelection,
   onCreateNode,
   onDropNode,
@@ -84,6 +86,10 @@ export function WorkflowCanvas({
     }
   })
   const hasSelectedEdge = edges.some((edge) => edge.selected)
+  const renderedNodes: CanvasNode[] = nodes.map((node): CanvasNode => ({
+    ...node,
+    data: { ...node.data, onOpenOutput: onOpenNodeOutput },
+  }))
 
   const deleteSelectedEdges = () => {
     setEdges((current) => current.filter((edge) => !edge.selected))
@@ -108,7 +114,7 @@ export function WorkflowCanvas({
     <div className="canvas-wrap" onDrop={handleDrop} onDragOver={(event) => event.preventDefault()}>
       <div className="canvas-caption"><span className="caption-kicker">CANVAS</span><span className="caption-separator">/</span><span>{nodes.length} 个节点</span><span className="caption-separator">·</span><span>{edges.length} 条连接</span></div>
       <ReactFlow
-        nodes={nodes}
+        nodes={renderedNodes}
         edges={renderedEdges}
         nodeTypes={workflowNodeTypes}
         onInit={setFlow}

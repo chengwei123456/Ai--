@@ -3,10 +3,13 @@ import { Check, MoreHorizontal, RotateCcw } from 'lucide-react'
 import { nodeMeta } from '../lib/workflow'
 import type { CanvasNode } from '../types/workflow'
 
-function WorkflowNode({ data, selected }: NodeProps<CanvasNode>) {
+function WorkflowNode({ id, data, selected }: NodeProps<CanvasNode>) {
   const item = nodeMeta[data.kind]
   const Icon = item.icon
   const branching = data.kind === 'condition'
+  const onOpenOutput = typeof data.onOpenOutput === 'function'
+    ? data.onOpenOutput as (nodeId: string) => void
+    : undefined
 
   return <div className={`workflow-node ${item.tone} ${selected ? 'is-selected' : ''} status-${data.status ?? 'idle'} ${branching ? 'is-condition' : ''}`}>
     {data.kind !== 'start' && <Handle type="target" position={Position.Left} id="in" />}
@@ -15,7 +18,15 @@ function WorkflowNode({ data, selected }: NodeProps<CanvasNode>) {
       <span className="node-kind">{item.category}</span>
       {data.status === 'running' && <span className="node-live"><i />运行中</span>}
       {data.status === 'success' && <Check size={14} className="node-check" />}
-      <button className="node-more nodrag" aria-label="节点菜单"><MoreHorizontal size={16} /></button>
+      <button
+        className="node-more nodrag"
+        aria-label="查看节点输出"
+        title="查看节点输出"
+        onClick={(event) => {
+          event.stopPropagation()
+          onOpenOutput?.(id)
+        }}
+      ><MoreHorizontal size={16} /></button>
     </div>
     <div className="node-name">{data.title}</div>
     <div className="node-subtitle">{data.subtitle}</div>
