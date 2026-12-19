@@ -640,6 +640,12 @@ def _project_changes_from_upstream(upstream: dict[str, Any]) -> list[Any]:
                 "content": source_data["content"],
                 "encoding": source_data.get("encoding", "utf-8"),
             })
+        elif isinstance(source_data.get("html"), str) and source_data["html"].strip():
+            changes.append({
+                "path": source_data.get("filename", "index.html"),
+                "content": source_data["html"],
+                "encoding": "utf-8",
+            })
     return changes
 
 

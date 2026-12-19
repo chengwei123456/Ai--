@@ -81,6 +81,7 @@ export default function App() {
   const [showModelManager, setShowModelManager] = useState(false)
   const [projectDirectory, setProjectDirectory] = useState<ProjectDirectoryHandle | null>(null)
   const [projectDirectoryName, setProjectDirectoryName] = useState('')
+  const [projectDirectoryError, setProjectDirectoryError] = useState(false)
   const [modelProviders, setModelProviders] = useState<ModelProvider[]>([])
   const closeModelManager = useCallback(() => setShowModelManager(false), [])
   const eventSourceClose = useRef<(() => void) | null>(null)
@@ -123,6 +124,7 @@ export default function App() {
       projectDirectoryRef.current = directory
       setProjectDirectory(directory)
       setProjectDirectoryName(directory.name)
+      setProjectDirectoryError(false)
       const result = addProjectWritebackBeforeEnds({ nodes, edges })
       if (result.inserted) {
         setNodes(result.graph.nodes)
@@ -469,7 +471,15 @@ export default function App() {
 
   const startRun = useCallback(async () => {
     if (running) return
-    const prepared = projectDirectory ? addProjectWritebackBeforeEnds({ nodes, edges }) : { graph: { nodes, edges }, inserted: false }
+    if (!projectDirectory) {
+      setProjectDirectoryError(true)
+      const startNode = nodes.find((node) => node.data.kind === 'start')
+      if (startNode) setSelectedId(startNode.id)
+      setActiveTab('config')
+      notify('请先在开始节点选择项目文件夹，再运行工作流')
+      return
+    }
+    const prepared = addProjectWritebackBeforeEnds({ nodes, edges })
     if (prepared.inserted) {
       setNodes(prepared.graph.nodes)
       setEdges(prepared.graph.edges)
@@ -488,10 +498,7 @@ export default function App() {
     setActiveEdgeId(null)
     setNodes((current) => current.map((node) => ({ ...node, data: { ...node.data, status: 'idle' } })))
     try {
-      if (!projectDirectory && nodes.some((node) => node.data.kind === 'project_apply')) {
-        throw new Error('工作流包含项目文件写回节点，请先在开始节点选择项目文件夹')
-      }
-      const writebackNodes = draft.nodes.filter((node) => node.kind === 'project_apply' && node.config.auto_added === true)
+      const writebackNodes = draft.nodes.filter((node) => node.kind === 'project_apply')
       for (const writeback of writebackNodes) {
         for (const edge of draft.edges.filter((item) => item.target === writeback.id)) {
           const source = draft.nodes.find((node) => node.id === edge.source && node.kind === 'agent')
@@ -500,7 +507,7 @@ export default function App() {
           source.config.prompt = [
             prompt,
             '本次运行已授权读写用户选择的项目目录。请根据任务和 project_files 直接完成实现，并返回所有需新建或修改文件的完整内容。',
-            '输出 JSON 对象，格式为 {"changes":[{"path":"index.html","content":"完整文件内容","encoding":"utf-8"}]}。path 必须是项目目录内的相对路径。不要只返回 filename/content/status，不要声称缺少文件系统工具，也不要省略完整文件内容。',
+            '输出 JSON 对象，格式为 {"changes":[{"path":"index.html","content":"完整文件内容","encoding":"utf-8"}]}。path 必须是项目目录内的相对路径。HTML 文件必须将完整源码放在 changes[].content 中，不要只返回 html、filename/content/status，不要声称缺少文件系统工具，也不要省略完整文件内容。',
           ].filter(Boolean).join('\n\n')
         }
       }
@@ -637,6 +644,7 @@ export default function App() {
         onOpenModels={() => setShowModelManager(true)}
         projectDirectoryName={projectDirectoryName}
         onChooseProjectDirectory={() => void chooseProjectFolder()}
+        projectDirectoryError={projectDirectoryError}
       />
     </div>
     <WorkflowManager

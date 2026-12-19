@@ -285,6 +285,17 @@ def test_project_writeback_accepts_filename_and_content_agent_output():
         "encoding": "utf-8",
     }]
 
+    html_changes = _project_changes_from_upstream({
+        "reviewer": {
+            "data": {"html": "<!doctype html><title>Ready</title>"},
+        },
+    })
+    assert html_changes == [{
+        "path": "index.html",
+        "content": "<!doctype html><title>Ready</title>",
+        "encoding": "utf-8",
+    }]
+
 
 @pytest.mark.asyncio
 async def test_provider_destination_rejects_private_addresses_and_private_dns(monkeypatch):

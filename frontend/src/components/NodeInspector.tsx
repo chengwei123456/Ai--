@@ -32,6 +32,7 @@ type NodeInspectorProps = {
   onNotify: (message: string) => void
   onOpenModels: () => void
   projectDirectoryName: string
+  projectDirectoryError: boolean
   onChooseProjectDirectory: () => void
 }
 
@@ -69,6 +70,7 @@ export function NodeInspector({
   onNotify,
   onOpenModels,
   projectDirectoryName,
+  projectDirectoryError,
   onChooseProjectDirectory,
 }: NodeInspectorProps) {
   const deleteSelected = () => {
@@ -94,6 +96,7 @@ export function NodeInspector({
         {selected.data.kind === 'start' && <div className="field-group project-start-folder">
           <label>项目目录</label>
           <button className="project-folder-button" type="button" onClick={onChooseProjectDirectory}><FolderOpen size={13} />{projectDirectoryName || '选择项目文件夹'}</button>
+          {projectDirectoryError && <small className="project-folder-error" role="alert">请先选择项目文件夹，再运行工作流</small>}
         </div>}
         {selected.data.kind === 'start' && <div className="field-group">
           <label htmlFor="start-task">本次任务</label>
